@@ -15,8 +15,9 @@ const SECRET = (process.env.TDX_CLIENT_SECRET || '').trim();
 const STOP_NAME = (process.env.STOP_NAME || '國立臺北教育大學').trim();
 const RADIUS = Math.min(800, Math.max(100, Number(process.env.RADIUS) || 300));
 const PORT = Number(process.env.PORT) || 3000;
-// 監聽位址：本機開發用 127.0.0.1（只有自己的電腦連得到）；部署到 Render 等平台時設 HOST=0.0.0.0，外面的連線才進得來
-const HOST = (process.env.HOST || '127.0.0.1').trim();
+// 監聽位址：本機開發用 127.0.0.1（只有自己的電腦連得到）。
+// 在 Render 上（平台會設 RENDER 環境變數）自動改用 0.0.0.0，外面的連線才進得來；其他平台可以自己設 HOST=0.0.0.0
+const HOST = (process.env.HOST || (process.env.RENDER ? '0.0.0.0' : '127.0.0.1')).trim();
 const LIVE = Boolean(ID && SECRET);
 
 const BASE = 'https://tdx.transportdata.tw/api/basic/v2/Bus';
