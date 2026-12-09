@@ -1,0 +1,735 @@
+<!DOCTYPE html>
+<html lang="zh-Hant-TW">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>聽見公車</title>
+<meta name="claude:search" content="A bus arrival reminder prototype designed for blind and low-vision riders, usable with a screen reader. Choose a stop and one or more routes, then hear spoken countdowns, get vibration alerts when the bus is close, and show a full-screen high-contrast route number to the driver. Runs on simulated arrival data, like an accessible bus tracker app.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Noto+Sans+TC:wght@400;700;900&display=swap" rel="stylesheet">
+<style>
+/* VOICE everyday tool, calm and very clear; usable by ear first, by eye second
+   IDEA a bus stop sign: route plates in bold numerals, plus the plate a rider holds up to the driver
+   PICTURE the waiting panel: huge route numbers with a strip showing the bus coming toward "you"
+   COLOUR white ground, near-black ink, bus blue band, signal yellow plates; night is deep navy-black
+   TYPE Noto Sans TC 900 for numbers and titles, Noto Sans TC 400/700 for text
+   LAYOUT laptop: waiting panel left (wide), steps 1-3 right; phone: title, waiting panel, steps */
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#0b111b);--ink:light-dark(#0b1220,#f1f4f9);--mute:light-dark(#3d4a5c,#b6c0cf);--blue:light-dark(#0047ab,#6fb0ff);--band:light-dark(#0047ab,#0a2550);--yel:#ffd400;--line:light-dark(#c9d2df,#2c3a4f);--soft:light-dark(#eef3fb,#121c2b);--red:light-dark(#b00020,#ff8a8a)}
+:root[data-theme=light]{color-scheme:light}
+:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+[hidden]{display:none !important}
+html,body{margin:0}
+body{background:var(--bg);color:var(--ink);font:17px/1.6 "Noto Sans TC","PingFang TC","Microsoft JhengHei",system-ui,sans-serif;overflow-x:clip}
+.band{padding-block:clamp(20px,3vw,44px);padding-left:max(5vw,16px);padding-right:max(5vw,16px)}
+.wrap{max-width:1240px;margin:0 auto}
+.top{background:var(--band);color:#fff}
+.top h1{margin:0;font-size:clamp(34px,5vw,50px);font-weight:900;line-height:1.05;letter-spacing:-.01em}
+.top p{margin:8px 0 0;font-size:17px;color:#dbe7ff}
+.flow{max-width:780px;display:grid;gap:22px}
+.big{width:100%;min-height:72px;font-size:22px;margin:6px 0 10px}
+.small{min-height:44px;font-size:15px;margin-top:8px}
+details.panel>summary,.logbox>summary{font-size:20px;font-weight:900;cursor:pointer;min-height:44px;display:flex;align-items:center}
+.logbox{margin-top:14px}.logbox>summary{font-size:16px}
+.msg{font-size:18px;font-weight:700;margin:4px 0 12px}
+.msg:empty{display:none}
+h2{font-size:24px;line-height:1.2;margin:0 0 6px;font-weight:900}
+h3{font-size:18px;margin:22px 0 6px}
+.hint{margin:0 0 12px;color:var(--mute);font-size:15px}
+.panel{border:2px solid var(--line);border-radius:14px;padding:clamp(16px,2.4vw,26px);background:var(--bg)}
+.waitp{border-color:var(--ink)}
+.stopline{margin:0 0 16px;font-size:18px}
+.stopline b{font-weight:900}
+.cards{display:grid;gap:14px}
+.card{display:grid;grid-template-columns:auto minmax(0,1fr);gap:18px;align-items:center;padding:14px;border-radius:12px;background:var(--soft)}
+.num{background:var(--yel);color:#000;font-weight:900;font-size:clamp(40px,7vw,64px);line-height:1;padding:14px 18px;border-radius:10px;min-width:2.4em;text-align:center;white-space:nowrap;border:3px solid #000}
+.st{margin:0;font-size:clamp(24px,3.6vw,34px);font-weight:900;line-height:1.15}
+.eta{margin:2px 0 10px;font-size:18px;color:var(--mute)}
+.card.near .st{color:var(--red)}
+.card.off .num{background:var(--line);color:var(--mute);border-color:var(--line)}
+.strip{position:relative;height:28px;margin-left:16px}
+.strip s{transform:translateX(-50%)}
+.strip i{position:absolute;top:12px;left:0;right:34px;height:4px;background:var(--line);border-radius:2px}
+.strip s{position:absolute;top:8px;width:12px;height:12px;border-radius:50%;background:var(--bg);border:3px solid var(--line);text-decoration:none}
+.strip .bus{position:absolute;top:2px;width:30px;height:24px;border-radius:6px 6px 4px 4px;background:var(--blue);transition:left .9s linear;transform:translateX(-50%)}
+.strip .bus::after{content:"";position:absolute;left:5px;right:5px;top:5px;height:8px;background:var(--bg);border-radius:2px;opacity:.85}
+.strip .me{position:absolute;right:0;top:0;font-size:14px;font-weight:700;line-height:28px}
+.empty{padding:18px;border:2px dashed var(--line);border-radius:12px;color:var(--mute);margin:0}
+.row{display:flex;flex-wrap:wrap;gap:10px;margin-top:18px}
+button,select{font:inherit;font-size:17px;color:inherit}
+.btn{min-height:52px;padding:10px 18px;border-radius:10px;border:2px solid var(--ink);background:var(--bg);font-weight:700;cursor:pointer}
+.btn.pri{background:var(--blue);border-color:var(--blue);color:light-dark(#fff,#04101f)}
+.btn:hover{background:var(--soft)}
+.btn.pri:hover{filter:brightness(1.1);background:var(--blue)}
+:focus-visible{outline:4px solid var(--yel);outline-offset:3px;box-shadow:0 0 0 7px #000}
+.side{display:grid;gap:22px}
+ul.pick{list-style:none;margin:0;padding:0;display:grid;gap:8px}
+.opt{width:100%;min-height:56px;display:flex;align-items:center;gap:12px;text-align:left;padding:10px 14px;border-radius:10px;border:2px solid var(--line);background:var(--bg);cursor:pointer}
+.opt:hover{border-color:var(--ink)}
+.opt[aria-pressed=true]{border-color:var(--blue);background:var(--soft);box-shadow:inset 6px 0 0 var(--blue)}
+.opt .t{flex:1}
+.opt .t b{display:block;font-size:18px}
+.opt .t span{font-size:15px;color:var(--mute);display:block}
+.opt .t .to{font-size:16px;color:var(--ink);font-weight:700}
+.opt .d{font-size:15px;white-space:nowrap;color:var(--mute);font-variant-numeric:tabular-nums}
+.locrow{margin:4px 0 10px}
+.plan{margin:0 0 16px;padding:12px 14px;border-radius:12px;border:2px solid var(--blue);background:var(--soft)}
+.plan p{margin:0 0 8px;font-size:17px;font-weight:700}
+.plan .leg{font-weight:400}
+.opt .t .legt{color:var(--ink)}
+.plan .btn{min-height:46px}
+a.btn{display:inline-flex;align-items:center;text-decoration:none;color:inherit}
+#dest{flex:1 1 14em;min-height:52px;padding:8px 12px;border-radius:10px;border:2px solid var(--ink);background:var(--bg);color:inherit;font:inherit;font-size:17px}
+#tripForm{margin:0}
+.chip{font-weight:900;font-size:22px;min-width:3em;text-align:center;padding:2px 8px;border-radius:6px;background:var(--yel);color:#000;border:2px solid #000;white-space:nowrap}
+.tick{font-size:15px;font-weight:700;white-space:nowrap;color:var(--mute)}
+.opt[aria-pressed=true] .tick{color:var(--blue)}
+fieldset{border:0;margin:0 0 14px;padding:0}
+legend{font-weight:700;margin-bottom:6px;padding:0}
+.radio{display:flex;align-items:center;gap:10px;min-height:44px}
+.radio input,.chk input{width:22px;height:22px;accent-color:var(--blue)}
+.radio small{color:var(--mute);font-size:14px}
+.chk{display:flex;align-items:center;gap:10px;min-height:44px}
+.field{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-bottom:10px}
+.field label{font-weight:700}
+select{min-height:46px;padding:6px 10px;border-radius:8px;border:2px solid var(--ink);background:var(--bg);font-size:16px}
+ol.log{margin:0;padding-left:0;list-style:none;font-size:15px;max-height:220px;overflow:auto;border-top:1px solid var(--line)}
+ol.log li{display:flex;gap:12px;padding:7px 0;border-bottom:1px solid var(--line)}
+ol.log time{color:var(--mute);white-space:nowrap;font-variant-numeric:tabular-nums}
+ol.log li.u span{color:var(--red);font-weight:700}
+.foot{border-top:2px solid var(--line);color:var(--mute);font-size:15px}
+.foot p{margin:0 0 6px;max-width:72ch}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+#ov{position:fixed;inset:0;z-index:9;background:#000;color:var(--yel);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2vh;padding:16px;text-align:center}
+#ov[hidden]{display:none}
+#ov p{margin:0;font-size:clamp(26px,6vw,56px);font-weight:900;line-height:1.1}
+#ov .pn{font-size:clamp(120px,38vw,420px);line-height:.95;font-weight:900;letter-spacing:-.03em}
+#ov.flash .pn{animation:fl 1s steps(1) infinite}
+@keyframes fl{50%{color:#000;background:var(--yel)}}
+#ov .row{justify-content:center}
+#ov .btn{background:#000;color:var(--yel);border-color:var(--yel);font-size:20px}
+#ov .chk{color:var(--yel)}
+@media(prefers-reduced-motion:reduce){#ov.flash .pn{animation:none}.strip .bus{transition:none}}
+@media(max-width:600px){.card{grid-template-columns:minmax(0,1fr);gap:10px}.num{justify-self:start}}
+</style>
+</head>
+<body>
+<header class="band top">
+  <div class="wrap">
+    <h1>聽見公車</h1>
+    <p>公車到站提醒與上車協助</p>
+  </div>
+</header>
+
+<main class="band">
+  <div class="wrap flow">
+    <!-- 等車中：選了公車才出現，出現時放在最上面 -->
+    <section class="panel waitp" id="sWait" aria-labelledby="h-wait" hidden>
+      <h2 id="h-wait" tabindex="-1">等車中</h2>
+      <p class="stopline" id="stopline"></p>
+      <div class="plan" id="planBox" hidden><p id="planLine"></p><p class="leg" id="planLeg" hidden></p></div>
+      <div class="cards" id="cards"></div>
+      <div class="row">
+        <button class="btn pri" id="now" type="button">現在還要多久</button>
+        <button class="btn" id="detailBtn" type="button">聽完整行程</button>
+        <a class="btn" id="walkBtn" href="#" target="_blank" rel="noopener" hidden>帶我走到站牌</a>
+        <a class="btn" id="xferWalk" href="#" target="_blank" rel="noopener" hidden>帶我走到轉乘站牌</a>
+        <button class="btn" id="plateBtn" type="button">大字號碼牌</button>
+        <button class="btn" id="stopBtn" type="button">停止等車</button>
+      </div>
+      <p class="hint" id="src"></p>
+      <details class="logbox"><summary>播報紀錄</summary><ol class="log" id="log"></ol></details>
+    </section>
+
+    <section class="panel" id="sLoc" aria-labelledby="h-loc">
+      <h2 id="h-loc">找附近站牌</h2>
+      <button class="btn pri big" id="locBtn" type="button">找我附近的站牌</button>
+      <p class="hint" id="locMsg">用手機定位，找出你附近的公車站牌。</p>
+      <label class="chk"><input type="checkbox" id="srChk"> 我有開螢幕閱讀器（VoiceOver 或 TalkBack）</label>
+      <button class="btn small" id="simBtn" type="button">測試用：模擬在教育大學門口</button>
+    </section>
+
+    <section class="panel" id="sTrip" aria-labelledby="h-trip" hidden>
+      <h2 id="h-trip">要去哪裡？</h2>
+      <form id="tripForm" class="field">
+        <label for="dest">目的地站名</label>
+        <input id="dest" type="text" autocomplete="off" enterkeyhint="search" placeholder="例如：臺北車站">
+        <button class="btn pri" type="submit">找公車</button>
+      </form>
+      <p class="hint">可以用鍵盤上的麥克風說出站名。</p>
+      <p class="msg" id="tripMsg" tabindex="-1"></p>
+      <ul class="pick" id="tripRes" aria-label="搭車方案"></ul>
+      <div class="row"><button class="btn" id="gmapBtn" type="button">用 Google 地圖規劃（含捷運）</button></div>
+    </section>
+
+    <details class="panel" id="sManual">
+      <summary>自己選站牌和路線</summary>
+      <p class="hint">同一個站名可能有好幾個站牌，請聽「往哪裡」確認方向。</p>
+      <h3 id="h-stops">附近站牌</h3>
+      <ul class="pick" id="stops" aria-labelledby="h-stops"></ul>
+      <h3 id="h-routes">這個站牌的路線</h3>
+      <p class="hint">按一下開始等，再按一下取消，可以同時等好幾路。</p>
+      <ul class="pick" id="routes" aria-labelledby="h-routes"></ul>
+    </details>
+
+    <details class="panel" id="sSet">
+      <summary>提醒設定</summary>
+      <fieldset>
+        <legend>播報方式</legend>
+        <label class="radio"><input type="radio" name="mode" id="m-tts" value="tts"> <span>網頁自己唸 <small>沒有開螢幕閱讀器時用</small></span></label>
+        <label class="radio"><input type="radio" name="mode" id="m-sr" value="sr"> <span>交給螢幕閱讀器 <small>開著 VoiceOver、TalkBack 時用，避免兩個聲音同時講</small></span></label>
+      </fieldset>
+      <div class="field">
+        <label for="th">剩幾分鐘時提醒</label>
+        <select id="th"><option value="2">剩 2 分鐘</option><option value="3">剩 3 分鐘</option><option value="5">剩 5 分鐘</option></select>
+      </div>
+      <div class="field">
+        <label for="every">定時播報</label>
+        <select id="every"><option value="0">不要定時播報</option><option value="30">每 30 秒</option><option value="60">每 1 分鐘</option><option value="120">每 2 分鐘</option></select>
+      </div>
+      <label class="chk"><input type="checkbox" id="vib"> 快到站時震動（Android 手機）</label>
+      <div class="row"><button class="btn" id="test" type="button">試聽語音</button></div>
+    </details>
+  </div>
+</main>
+
+<footer class="band foot">
+  <div class="wrap">
+    <p>到站資料來源：交通部 TDX 運輸資料流通服務平臺，大約每分鐘更新一次。沒有設定金鑰時會顯示模擬資料，畫面上會註明。</p>
+    <p>本系統只是輔助工具，不能取代白手杖、導盲犬和定向行動能力。到站時間是估計值，可能有誤差。</p>
+  </div>
+</footer>
+
+<div class="sr" id="live" aria-live="polite" aria-atomic="true"></div>
+<div class="sr" id="alert" aria-live="assertive" aria-atomic="true"></div>
+
+<div id="ov" role="dialog" aria-modal="true" aria-label="大字號碼牌" hidden>
+  <p>司機您好，我要搭</p>
+  <div class="pn" id="pn">—</div>
+  <p>請停車，謝謝</p>
+  <div class="row">
+    <button class="btn" id="ovNext" type="button">換下一路</button>
+    <button class="btn" id="ovClose" type="button">關閉號碼牌</button>
+  </div>
+  <label class="chk"><input type="checkbox" id="flash" checked> 號碼閃爍（每秒一次）</label>
+</div>
+
+<script>
+{
+const $ = s => document.querySelector(s);
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+// TDX StopStatus：0 正常、1 尚未發車、2 交管不停靠、3 末班車已過、4 今日未營運
+const STATUS = {1:'尚未發車', 2:'交管不停靠', 3:'末班車已過', 4:'今日未營運'};
+let REFRESH = 30;   // 會改成後端回傳的 refresh 秒數
+let stale = false;
+
+const st = {stop:'', watch:[], mode:'tts', th:3, every:60, vib:true};
+// 只記住提醒設定；站牌和路線屬於上次所在的位置，重新開啟時不沿用，避免誤導
+try { const o = JSON.parse(localStorage.getItem('bus-live') || '{}'); for (const k of ['mode','th','every','vib']) if (k in o) st[k] = o[k]; } catch(e) {}
+if (![2,3,5].includes(+st.th)) st.th = 3;
+if (st.mode !== 'sr') st.mode = 'tts';
+const save = () => { try { localStorage.setItem('bus-live', JSON.stringify(st)); } catch(e) {} };
+
+let STOPS = [], mode = '', updated = null, fails = 0, sig = '';
+const prev = {};
+// 使用者位置：null 表示還沒定位，不載入任何站牌。位置只存在記憶體，不寫進 localStorage
+let loc = null, relocated = false, locByUser = false;
+const SIM = {lat:25.02420, lon:121.54500, acc:0, sim:true};   // 教育大學門口（概略座標）
+
+const stopObj = () => STOPS.find(s => s.id === st.stop) || STOPS[0];
+const find = r => (stopObj()?.routes || []).find(x => x.route === r);
+const key = r => st.stop + '|' + r;
+const mins = e => e < 60 ? '不到 1 分鐘' : '約 ' + Math.round(e / 60) + ' 分鐘';
+function info(r) {
+  const x = find(r);
+  if (!x) return {off:true, st:'暫無資料', to:'', t:Infinity};
+  const to = x.to ? '往 ' + x.to : '';
+  if (STATUS[x.status]) return {off:true, st:STATUS[x.status], to, t:Infinity};
+  if (x.eta == null) return {off:true, st:'暫無資料', to, t:Infinity};
+  if (x.eta <= 60) return {st:'即將進站', to, t:x.eta, near:true};
+  return {st:mins(x.eta), to, t:x.eta, near:x.eta <= st.th * 60};
+}
+const sentence = r => r + '，' + info(r).st;
+const sortedWatch = () => [...st.watch].sort((a, b) => info(a).t - info(b).t);
+// 用「往 哪裡」描述站牌：整理這個站牌各路線的終點，取出現最多次的（最多 3 個）
+// 「捷運麟光站」「麟光」視為同一個（只對捷運站去掉「站」）；括號裡的補充說明拿掉
+function towards(s) {
+  const cnt = new Map();
+  s.routes.forEach((x, i) => {
+    if (!x.to) return;
+    let k = String(x.to).replace(/[(（].*?[)）]/g, '').trim();
+    if (k.startsWith('捷運')) k = k.replace(/^捷運/, '').replace(/站$/, '');
+    if (!k) return;
+    const c = cnt.get(k) || {n:0, i};
+    c.n++; cnt.set(k, c);
+  });
+  const list = [...cnt].sort((a, b) => b[1].n - a[1].n || a[1].i - b[1].i);
+  let pick = list.filter(([, c]) => c.n >= 2).slice(0, 3);
+  if (pick.length < 2) pick = list.slice(0, 2);
+  return pick.length ? '往 ' + pick.map(([k]) => k).join('、') : '';
+}
+// 終點資料還沒到時，先用路線號碼描述
+const label = s => towards(s) || (s.routes.length ? s.routes.slice(0, 3).map(x => x.route).join('、') + ' 等路線的站牌' : '');
+const distText = s => s.dist != null ? '約 ' + Math.round(s.dist) + ' 公尺' : '';
+
+// ---- speaking ----
+let unlocked = false;
+const unlock = () => { unlocked = true; };
+document.addEventListener('pointerdown', unlock, {once:true});
+document.addEventListener('keydown', unlock, {once:true});
+const pad = n => String(n).padStart(2, '0');
+const hms = d => pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
+// 只用一種聲音：網頁語音，或交給螢幕閱讀器，避免兩個聲音同時講
+function say(text, urgent, focused) {
+  const li = document.createElement('li');
+  if (urgent) li.className = 'u';
+  const t = document.createElement('time'); t.textContent = hms(new Date());
+  const sp = document.createElement('span'); sp.textContent = text;
+  li.append(t, sp);
+  const log = $('#log'); log.prepend(li);
+  while (log.children.length > 12) log.lastChild.remove();
+  if (st.mode === 'sr') {
+    if (focused) return;   // 焦點已經移到這段文字上，螢幕閱讀器會自己唸，不再重複
+    const reg = urgent ? $('#alert') : $('#live');
+    reg.textContent = '';
+    setTimeout(() => { reg.textContent = text; }, 80);
+  }
+  else if (unlocked && 'speechSynthesis' in window) {
+    try {
+      if (urgent) speechSynthesis.cancel();
+      const u = new SpeechSynthesisUtterance(text);
+      u.lang = 'zh-TW'; u.rate = 1;
+      speechSynthesis.speak(u);
+    } catch(e) {}
+  }
+}
+function buzz(p) { if (st.vib && navigator.vibrate) { try { navigator.vibrate(p); } catch(e) {} } }
+
+// ---- rendering ----
+function renderStops() {
+  $('#stops').innerHTML = STOPS.map(s => `<li><button class="opt" type="button" data-stop="${esc(s.id)}" aria-pressed="${s.id === st.stop}">
+    <span class="t"><b>${esc(s.name)}</b><span class="to">${esc(label(s))}</span><span>${s.routes.length} 條路線：${esc(s.routes.slice(0, 4).map(x => x.route).join('、'))}${s.routes.length > 4 ? ' 等' : ''}</span></span>
+    ${s.dist != null ? `<span class="d">約 ${Math.round(s.dist)} 公尺</span>` : ''}
+    </button></li>`).join('') || `<li class="empty">${loc ? '附近找不到公車站牌。可以走到大路旁再按一次「用我的位置找站牌」。' : '找不到這個站牌的資料。'}</li>`;
+}
+function renderRoutes() {
+  const s = stopObj();
+  $('#routes').innerHTML = (s ? s.routes : []).map(x => {
+    const on = st.watch.includes(x.route);
+    return `<li><button class="opt" type="button" data-route="${esc(x.route)}" aria-pressed="${on}">
+      <span class="chip">${esc(x.route)}</span><span class="t"><b>${x.to ? '往 ' + esc(x.to) : '方向未提供'}</b></span>
+      <span class="tick">${on ? '等車中' : '加入'}</span></button></li>`;
+  }).join('');
+}
+function renderCards() {
+  const s = stopObj();
+  $('#sWait').hidden = !st.watch.length;   // 有在等的公車才顯示「等車中」
+  $('#stopline').innerHTML = s ? `<b>${esc(s.name)}</b>，${esc(label(s))}${s.dist != null ? '，' + distText(s) : ''}` : '';
+  const ok = s && Number.isFinite(s.lat) && Number.isFinite(s.lon);
+  $('#walkBtn').hidden = !ok;
+  if (ok) {
+    $('#walkBtn').href = `https://www.google.com/maps/dir/?api=1&destination=${s.lat},${s.lon}&travelmode=walking&dir_action=navigate`;
+    $('#walkBtn').setAttribute('aria-label', `帶我走到站牌：${s.name.replace(/[(（].*?[)）]/g, '')}，${label(s).split('、')[0]}（開啟 Google 地圖）`);
+  }
+  if (!st.watch.length) {
+    $('#cards').innerHTML = '';
+    return;
+  }
+  $('#cards').innerHTML = st.watch.map(r => `<article class="card" data-card="${esc(r)}" aria-label="${esc(r)} 號公車">
+    <div class="num" aria-hidden="true">${esc(r)}</div>
+    <div><p class="st"></p><p class="eta"></p>
+    <div class="strip" aria-hidden="true"><i></i>${[0,1,2,3,4,5].map(j => `<s style="left:calc((100% - 34px) * ${j / 5})"></s>`).join('')}<b class="bus"></b><span class="me">你</span></div></div>
+  </article>`).join('');
+  updateCards();
+}
+function updateCards() {
+  for (const r of st.watch) {
+    const c = document.querySelector(`[data-card="${CSS.escape(r)}"]`); if (!c) continue;
+    const i = info(r);
+    c.querySelector('.st').textContent = i.st;
+    c.querySelector('.eta').textContent = i.to;
+    c.classList.toggle('near', !!i.near && !i.off);
+    c.classList.toggle('off', !!i.off);
+    const pos = i.off ? 0 : 1 - Math.min(i.t, 600) / 600;   // 0–10 分鐘的位置
+    c.querySelector('.bus').style.left = `calc((100% - 34px) * ${pos.toFixed(3)})`;
+  }
+}
+function srcLine() {
+  const el = $('#src');
+  if (!loc) { el.textContent = ''; return; }
+  if (!updated) { el.textContent = fails ? '無法取得公車資料，正在重試…' : '正在取得公車資料…'; return; }
+  const base = mode === 'mock' ? '模擬模式：後端沒有設定 TDX 金鑰，以下時間是假的' : '即時資料（TDX），' + hms(updated) + ' 更新';
+  if (mode === 'mock' && loc && !loc.sim) $('#locMsg').textContent = '模擬模式只有教育大學的三個站位，距離是用你的真實位置算的。填入 TDX 金鑰後才會列出你附近真正的站牌。';
+  el.textContent = fails ? base + '。目前連線中斷，正在重試'
+    : stale ? base + '。TDX 暫時無法更新，時間是手機自己倒數的，可能不準' : base;
+}
+function syncSettings() {
+  for (const m of ['tts','sr']) $('#m-' + m).checked = st.mode === m;
+  $('#srChk').checked = st.mode === 'sr';
+  $('#th').value = String(st.th); $('#every').value = String(st.every);
+  $('#vib').checked = !!st.vib;
+}
+
+// ---- alerts ----
+function check() {
+  for (const r of st.watch) {
+    const k = key(r), i = info(r), p = prev[k];
+    if (p !== undefined && !i.off) {
+      if (p > 60 && i.t <= 60) { buzz([600, 200, 600, 200, 600]); say(r + ' 即將進站，請準備上車', true); }
+      else if (p > st.th * 60 && i.t <= st.th * 60) { buzz([300, 150, 300]); say(r + ' ' + i.st + '到站，請準備', true); }
+    }
+    prev[k] = i.t;
+  }
+}
+
+// ---- data ----
+let loading = false;
+async function load() {
+  if (loading || !loc) return;   // 沒有位置就不載入任何站牌
+  loading = true;
+  try {
+    const res = await fetch(`/api/eta?lat=${loc.lat}&lon=${loc.lon}`, {cache:'no-store'});
+    const j = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(j.error || 'HTTP ' + res.status);
+    const first = !updated, fresh = relocated;
+    relocated = false;
+    if (j.stale && fresh) { relocated = true; throw new Error(j.warnings?.[0] || '資料暫時無法更新'); }
+    if (j.stale && !stale) say('公車資料暫時無法更新，時間改用手機自己倒數，可能不準', true);
+    if (!j.stale && stale) say('公車資料已恢復更新');
+    stale = !!j.stale;
+    if (Number(j.refresh) >= 15) REFRESH = Number(j.refresh);
+    if (j.stale) { loading = false; srcLine(); return; }   // 保留本機倒數中的資料，不用舊資料蓋掉
+    STOPS = Array.isArray(j.stops) ? j.stops : [];
+    mode = j.mode; updated = new Date();
+    if (fails) say('已恢復連線');
+    fails = 0;
+    if (fresh) st.stop = STOPS[0]?.id || '';   // 重新定位後先選最近的站位
+    else if (!STOPS.some(s => s.id === st.stop)) st.stop = STOPS[0]?.id || '';
+    const nsig = JSON.stringify(STOPS.map(s => [s.id, Math.round((s.dist ?? 0) / 10), s.routes.map(x => x.route + x.to)]));
+    if (nsig !== sig || fresh) {   // 站位或路線有變才重畫清單，避免打斷螢幕閱讀器的焦點
+      sig = nsig;
+      const s = stopObj();
+      if ((first || fresh) && s) st.watch = st.watch.filter(r => s.routes.some(x => x.route === r));
+      renderStops(); renderRoutes(); renderCards();
+    } else updateCards();
+    if (fresh) {
+      const s = stopObj();
+      for (const r of st.watch) prev[key(r)] = info(r).t;
+      $('#sTrip').hidden = !s;
+      $('#locBtn').textContent = '重新定位';
+      if (!s) say('附近找不到公車站牌。可以走到大路旁再試一次', true);
+      else if (st.watch.length) say(`位置已更新，最近的站牌約 ${Math.round(s.dist ?? 0)} 公尺`);
+      else {
+        // 下一步：問要去哪裡。使用者自己按按鈕定位時，才把焦點移到目的地欄位（自動定位時不搶焦點、不跳出鍵盤）
+        say(`找到 ${STOPS.length} 個附近站牌。請輸入要去哪裡`);
+        if (locByUser) $('#dest').focus();
+      }
+    } else check();
+  } catch (e) {
+    fails++;
+    if (fails === 1 || fails % 6 === 0) say('無法取得公車資料：' + e.message, true);
+  }
+  loading = false;
+  srcLine();
+}
+
+// ---- location ----
+function setLoc(next, msg) {
+  loc = next; relocated = !!next; sinceLoad = 0;
+  srcLine();
+  $('#locMsg').textContent = msg + (next ? ' 正在找附近站牌，第一次可能要等一分鐘左右。' : '');
+  load();
+}
+$('#locBtn').addEventListener('click', e => {
+  locByUser = !!e.isTrusted;
+  if (!window.isSecureContext) {
+    const m = '這個網址不能定位：瀏覽器只允許 https 或 localhost 的網頁取得位置。手機測試請用 HTTPS 網址。';
+    $('#locMsg').textContent = m; say(m, true); return;
+  }
+  if (!navigator.geolocation) { say('這個瀏覽器不支援定位，請換一個瀏覽器', true); return; }
+  $('#locMsg').textContent = '正在定位。第一次使用時，瀏覽器會問能不能使用位置，請選允許。';
+  say('正在定位');
+  navigator.geolocation.getCurrentPosition(p => {
+    const acc = Math.round(p.coords.accuracy);
+    setLoc({lat:p.coords.latitude, lon:p.coords.longitude, acc},
+      `已定位，誤差約 ${acc} 公尺。${acc > 50 ? '誤差偏大，請留意站牌方向。' : ''}`);
+  }, err => {
+    const m = err.code === 1 ? '沒有定位權限。請到瀏覽器設定允許這個網站使用位置，再按一次「用我的位置找站牌」。'
+      : err.code === 3 ? '定位逾時，可能在室內或訊號不好，請到戶外再試一次。'
+      : '無法取得位置，請再試一次。';
+    $('#locMsg').textContent = m; say(m, true);
+  }, {enableHighAccuracy:true, timeout:15000, maximumAge:10000});
+});
+$('#simBtn').addEventListener('click', e => {
+  locByUser = !!e.isTrusted;
+  setLoc({...SIM}, '正在使用模擬位置：國立臺北教育大學門口（概略座標）。');
+  say('使用模擬位置');
+});
+
+// ---- events ----
+$('#stops').addEventListener('click', e => {
+  const b = e.target.closest('[data-stop]'); if (!b) return;
+  st.stop = b.dataset.stop;
+  const s = stopObj();
+  st.watch = st.watch.filter(r => s.routes.some(x => x.route === r));
+  for (const r of st.watch) prev[key(r)] = info(r).t;
+  showPlan('', null);
+  save(); renderStops(); renderRoutes(); renderCards();
+  say(`已選擇站牌 ${nm(s.name)}，${label(s)}${s.dist != null ? '，' + distText(s) : ''}，有 ${s.routes.length} 條路線`);
+  const again = document.querySelector(`[data-stop="${CSS.escape(st.stop)}"]`); if (again) again.focus();
+});
+$('#routes').addEventListener('click', e => {
+  const b = e.target.closest('[data-route]'); if (!b) return;
+  const r = b.dataset.route;
+  if (st.watch.includes(r)) { st.watch = st.watch.filter(x => x !== r); say('已取消等 ' + r); }
+  else { st.watch.push(r); prev[key(r)] = info(r).t; say('開始等 ' + sentence(r)); }
+  if (!st.watch.length) showPlan('', null);
+  save(); renderRoutes(); renderCards();
+  const again = document.querySelector(`[data-route="${CSS.escape(r)}"]`); if (again) again.focus();
+});
+$('#now').addEventListener('click', () => {
+  if (!st.watch.length) { say('目前沒有在等的公車'); return; }
+  say(sortedWatch().map(sentence).join('。') + (curLeg ? '。' + legShort(curLeg) : ''));
+});
+$('#stopBtn').addEventListener('click', () => {
+  st.watch = []; showPlan('', null); save(); renderRoutes(); renderCards();
+  say('已停止等車。可以輸入新的目的地');
+  if (!$('#sTrip').hidden) $('#dest').focus();
+});
+document.querySelectorAll('input[name=mode]').forEach(i => i.addEventListener('change', () => { st.mode = i.value; save(); syncSettings(); }));
+$('#srChk').addEventListener('change', e => { st.mode = e.target.checked ? 'sr' : 'tts'; save(); syncSettings(); });
+$('#th').addEventListener('change', e => { st.th = +e.target.value; save(); updateCards(); });
+$('#every').addEventListener('change', e => { st.every = +e.target.value; save(); });
+$('#vib').addEventListener('change', e => { st.vib = e.target.checked; save(); });
+$('#test').addEventListener('click', () => { unlocked = true; buzz(200); say('語音測試：235，4 分鐘後進站'); });
+
+// ---- Google 地圖 ----
+$('#walkBtn').addEventListener('click', () => say('正在開啟 Google 地圖步行導航'));
+$('#xferWalk').addEventListener('click', () => say('正在開啟 Google 地圖，導航到轉乘站牌'));
+
+// ---- 找公車：直達與轉乘 ----
+let tripBusy = false, lastTrip = [], lastKind = 'direct', lastJ = null, legRetry = null;
+let curLeg = null, legBusy = false, curPlan = '', hinted = false;   // curPlan：按「聽完整行程」時唸的內容
+const stopById = id => STOPS.find(s => s.id === id);
+// 唸的時候拿掉括號裡的補充（「臺北車站(忠孝)」唸成「臺北車站」），畫面上保留完整站名
+const nm = s => String(s || '').replace(/[(（].*?[)）]/g, '').trim();
+const when = (eta, status) => STATUS[status] || (eta == null ? '沒有到站資料' : eta <= 60 ? '即將進站' : Math.round(eta / 60) + ' 分鐘後進站');
+const tripWhen = o => when(o.eta, o.status);
+const dirOf = o => { const s = stopById(o.stopId); return s ? label(s) : (o.to ? '往 ' + o.to : ''); };
+const dirShort = o => dirOf(o).split('、')[0];
+const distOf = o => o.dist != null ? `約 ${Math.round(o.dist)} 公尺` : '';
+const legWhen = x => x.legPending ? '時間稍後更新' : when(x.eta, x.status);
+const mayMissLeg = x => x.eta != null && x.arrive != null && x.eta < x.arrive;
+const legShort = x => `轉乘的 ${x.route} ${legWhen(x)}${mayMissLeg(x) ? '，可能接不上' : ''}`;
+const xferHow = x => x.sameStop ? `同站轉 ${x.route}` : `走 ${Math.round(x.walk)} 公尺換站牌，轉 ${x.route}`;
+// 先唸重點的一句話
+const directShort = o => `${o.route}，${tripWhen(o)}，坐 ${o.stops} 站${o.mayMiss ? '，走過去可能趕不上' : ''}`;
+const xferShort = o => o.transfer.unavailable
+  ? `${o.route} 轉 ${o.transfer.route}，${o.transfer.route} ${STATUS[o.transfer.status]}，現在搭不到`
+  : `${o.route} 轉 ${o.transfer.route}，總共約 ${o.minutes} 分鐘，${o.route} ${tripWhen(o)}`;
+// 想聽再聽的完整說明
+const boardFull = o => `上車站牌：${nm(o.stopName)}，${dirOf(o)}${o.dist != null ? '，' + distOf(o) : ''}。`;
+const directFull = o => `搭 ${o.route}，${tripWhen(o)}。${boardFull(o)}坐 ${o.stops} 站，到 ${nm(o.alight)} 下車。`;
+const xferFull = o => {
+  const x = o.transfer;
+  return `先搭 ${o.route}，${tripWhen(o)}。${boardFull(o)}坐 ${o.stops} 站，到 ${nm(o.alight)} 下車。` +
+    (x.sameStop ? '在同一個站牌' : `走約 ${Math.round(x.walk)} 公尺到 ${nm(x.board)} 站牌，可能要過馬路，`) +
+    `轉搭 ${x.route}，${x.route} ${legWhen(x)}${mayMissLeg(x) ? '，照目前時間可能接不上這班' : ''}。坐 ${x.stops} 站，到 ${nm(x.alight)} 下車。總共大約 ${o.minutes} 分鐘。`;
+};
+
+// 轉乘清單裡第二段的時間暫時查不到時，15 秒後再查一次並更新清單
+async function refreshTripLegs() {
+  if (lastKind !== 'xfer' || !lastTrip.length) return;
+  try {
+    const res = await fetch('/api/legs?q=' + encodeURIComponent(JSON.stringify(lastTrip.map(o => o.transfer.leg))), {cache:'no-store'});
+    const j = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(j.error || 'HTTP ' + res.status);
+    for (const o of lastTrip) {
+      const x = o.transfer, l = j.legs[`${x.leg.stop}|${x.leg.route}|${x.leg.dir}`];
+      if (!l) continue;
+      Object.assign(x, l, {legPending: false, unavailable: [1, 2, 3, 4].includes(l.status)});
+    }
+    renderTrip(lastJ, true);
+    say('轉乘時間已更新。' + legShort(lastTrip[0].transfer));
+  } catch (e) { legRetry = setTimeout(refreshTripLegs, 20000); }
+}
+function renderTrip(j, quiet) {
+  lastJ = j;
+  clearTimeout(legRetry);
+  const n = j.direct.length, m = j.transfers.length;
+  const note = j.exact ? '' : `沒有完全相同的站名，用「${j.matches.slice(0, 3).map(nm).join('、')}」比對。`;
+  let msg, html = '';
+  if (n) {
+    lastKind = 'direct'; lastTrip = j.direct;
+    msg = `直達 ${nm(j.dest)} 有 ${n} 條。最早到目的地的是 ${directShort(j.direct[0])}。${note}`;
+    html = j.direct.map((o, i) => `<li><button class="opt" type="button" data-trip="${i}">
+      <span class="chip">${esc(o.route)}</span>
+      <span class="t"><b>${esc(tripWhen(o))}，坐 ${o.stops} 站${o.mayMiss ? '（走過去可能趕不上）' : ''}</b>
+      <span>到 ${esc(o.alight)} 下車</span>
+      <span>站牌：${esc(o.stopName)}，${esc(dirShort(o))}，${esc(distOf(o))}</span></span></button></li>`).join('');
+  } else if (m) {
+    lastKind = 'xfer'; lastTrip = j.transfers;
+    const ok = j.transfers.filter(o => !o.transfer.unavailable);
+    msg = ok.length ? `沒有直達，有 ${ok.length} 個轉乘一次的方案。最早到目的地的是 ${xferShort(ok[0])}。${note}`
+      : `沒有直達。轉乘一次的方案，轉乘公車現在都停駛。${note}`;
+    html = j.transfers.map((o, i) => { const x = o.transfer; return `<li><button class="opt" type="button" data-trip="${i}">
+      <span class="chip">${esc(o.route)}</span>
+      <span class="t"><b>${x.unavailable ? `現在搭不到：${esc(x.route)} ${esc(STATUS[x.status])}` : `轉 ${esc(x.route)}，總共約 ${o.minutes} 分鐘`}</b>
+      <span>${esc(o.route)} ${esc(tripWhen(o))}，坐 ${o.stops} 站到 ${esc(o.alight)}</span>
+      <span class="legt">${esc(xferHow(x))}${x.sameStop ? '' : '（可能要過馬路）'}，${esc(x.route)} ${esc(legWhen(x))}，坐 ${x.stops} 站到 ${esc(x.alight)}</span>
+      <span>站牌：${esc(o.stopName)}，${esc(dirShort(o))}，${esc(distOf(o))}</span></span></button></li>`; }).join('');
+  } else {
+    lastTrip = [];
+    msg = `附近沒有公車能直達，或轉乘一次到 ${nm(j.dest)}。${note}請確認站名，或用 Google 地圖規劃。`;
+  }
+  $('#tripMsg').textContent = msg + (lastTrip.length ? '選一個方案就開始等車。' : '');
+  $('#tripRes').innerHTML = html;
+  if (m && !n && j.transfers.some(o => o.transfer.legPending)) legRetry = setTimeout(refreshTripLegs, 15000);
+  if (!quiet) { $('#tripMsg').focus(); say($('#tripMsg').textContent, !lastTrip.length, true); }
+}
+function updateLeg() {
+  $('#planLeg').hidden = !curLeg;
+  if (curLeg) $('#planLeg').textContent = `轉乘 ${curLeg.route}：${legWhen(curLeg)}（在 ${curLeg.board}）${mayMissLeg(curLeg) ? '，照目前時間可能接不上' : ''}`;
+}
+async function loadLeg() {
+  if (!curLeg || legBusy) return;
+  legBusy = true;
+  try {
+    const res = await fetch('/api/legs?q=' + encodeURIComponent(JSON.stringify([curLeg.leg])), {cache:'no-store'});
+    const j = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(j.error || 'HTTP ' + res.status);
+    const l = j.legs[`${curLeg.leg.stop}|${curLeg.leg.route}|${curLeg.leg.dir}`];
+    if (l && curLeg) { curLeg.eta = l.eta; curLeg.status = l.status; curLeg.legPending = false; }
+    updateLeg();
+  } catch (e) { /* 轉乘資料更新失敗時保留本機倒數 */ }
+  legBusy = false;
+}
+function showPlan(text, walkTo, leg) {
+  curLeg = leg ? {...leg} : null;
+  if (!text) curPlan = '';
+  updateLeg();
+  $('#planBox').hidden = !text;
+  $('#planLine').textContent = text ? '行程：' + text : '';
+  $('#xferWalk').hidden = !walkTo;
+  if (walkTo) $('#xferWalk').href = `https://www.google.com/maps/dir/?api=1&destination=${walkTo.lat},${walkTo.lon}&travelmode=walking&dir_action=navigate`;
+}
+$('#tripForm').addEventListener('submit', async e => {
+  e.preventDefault();
+  const dest = $('#dest').value.trim();
+  if (!dest) { say('請先輸入目的地', true); $('#dest').focus(); return; }
+  if (!loc) { say('要先找你附近的站牌', true); $('#locBtn').focus(); return; }
+  if (tripBusy) return;
+  tripBusy = true;
+  $('#tripRes').innerHTML = '';
+  $('#tripMsg').textContent = '正在查詢，請稍等。';
+  say('正在查詢');
+  try {
+    const q = new URLSearchParams({dest, lat: loc.lat, lon: loc.lon});
+    const res = await fetch('/api/direct?' + q, {cache:'no-store'});
+    const j = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(j.error || 'HTTP ' + res.status);
+    renderTrip(j);
+  } catch (err) {
+    lastTrip = [];
+    $('#tripMsg').textContent = '查詢失敗：' + err.message;
+    say('查詢失敗：' + err.message, true);
+  }
+  tripBusy = false;
+});
+$('#tripRes').addEventListener('click', e => {
+  const b = e.target.closest('[data-trip]'); if (!b) return;
+  const o = lastTrip[+b.dataset.trip]; if (!o) return;
+  if (!stopById(o.stopId)) { say('站牌資料已經更新，請再查詢一次', true); return; }
+  st.stop = o.stopId;
+  let msg;
+  if (lastKind === 'xfer') {
+    const x = o.transfer;
+    st.watch = [o.route];
+    showPlan(`${o.route} 坐 ${o.stops} 站到 ${o.alight}，${xferHow(x)}，坐 ${x.stops} 站到 ${x.alight}`, !x.sameStop && Number.isFinite(x.lat) ? x : null, x);
+    curPlan = xferFull(o);
+    msg = `開始等 ${o.route}，${tripWhen(o)}。請到 ${nm(o.stopName)} 站牌，${dirShort(o)}，${distOf(o)}。坐 ${o.stops} 站，${xferHow(x)}。`;
+  } else {
+    // 同一個站牌上其他也直達的路線一起等，哪一班先來就搭哪一班
+    const same = lastTrip.filter(x => x.stopId === o.stopId).map(x => x.route);
+    st.watch = [o.route, ...same.filter(r => r !== o.route)];
+    const others = st.watch.slice(1);
+    showPlan(`搭 ${st.watch.join(' 或 ')}，坐約 ${o.stops} 站到 ${o.alight}`, null);
+    curPlan = directFull(o) + (others.length ? `${others.join('、')} 也會到，哪一班先來就搭哪一班。` : '');
+    msg = `開始等 ${o.route}，${tripWhen(o)}。請到 ${nm(o.stopName)} 站牌，${dirShort(o)}，${distOf(o)}。` + (others.length ? `也會提醒 ${others.join('、')}。` : '');
+  }
+  for (const r of st.watch) prev[key(r)] = info(r).t;
+  save(); renderStops(); renderRoutes(); renderCards();
+  $('#h-wait').focus();
+  say(msg + (hinted ? '' : '要聽完整行程，按「聽完整行程」。'));
+  hinted = true;
+});
+$('#detailBtn').addEventListener('click', () => {
+  if (curPlan) { say(curPlan + (curLeg ? legShort(curLeg) + '。' : '')); return; }
+  const s = stopObj();
+  say(s ? `站牌：${nm(s.name)}，${label(s)}${s.dist != null ? '，' + distText(s) : ''}。` + sortedWatch().map(sentence).join('。') : '目前沒有行程');
+});
+$('#gmapBtn').addEventListener('click', () => {
+  const dest = $('#dest').value.trim();
+  if (!dest) { say('請先輸入要去的地方', true); $('#dest').focus(); return; }
+  const url = 'https://www.google.com/maps/dir/?api=1&travelmode=transit&destination=' + encodeURIComponent(dest);
+  say('正在開啟 Google 地圖');
+  const w = window.open(url, '_blank', 'noopener');
+  if (w === null) location.href = url;
+});
+
+// ---- big plate ----
+let plateIdx = 0, opener = null;
+function showPlate() {
+  const list = sortedWatch();
+  $('#pn').textContent = list.length ? list[plateIdx % list.length] : '—';
+  $('#ovNext').hidden = list.length < 2;
+}
+$('#plateBtn').addEventListener('click', e => {
+  if (!st.watch.length) { say('請先選一條要等的路線，才能顯示號碼牌'); return; }
+  opener = e.currentTarget; plateIdx = 0; showPlate();
+  $('#ov').hidden = false; $('#ovClose').focus();
+  say('號碼牌 ' + $('#pn').textContent + '。螢幕朝向來車');
+});
+$('#ovNext').addEventListener('click', () => { plateIdx++; showPlate(); say('號碼牌改成 ' + $('#pn').textContent); });
+const closePlate = () => { $('#ov').hidden = true; if (opener) opener.focus(); say('已關閉號碼牌'); };
+$('#ovClose').addEventListener('click', closePlate);
+$('#flash').addEventListener('change', e => $('#ov').classList.toggle('flash', e.target.checked));
+$('#ov').classList.add('flash');
+document.addEventListener('keydown', e => {
+  if ($('#ov').hidden) return;
+  if (e.key === 'Escape') closePlate();
+  if (e.key === 'Tab') {
+    const f = [...$('#ov').querySelectorAll('button:not([hidden]),input')];
+    const i = f.indexOf(document.activeElement);
+    if (e.shiftKey && i <= 0) { e.preventDefault(); f[f.length - 1].focus(); }
+    else if (!e.shiftKey && i === f.length - 1) { e.preventDefault(); f[0].focus(); }
+  }
+});
+
+// ---- clock：每秒在本機倒數，每 20 秒向後端拿新資料 ----
+let since = 0, sinceLoad = 0;
+setInterval(() => {
+  for (const s of STOPS) for (const x of s.routes) if (typeof x.eta === 'number' && x.eta > 0) x.eta--;
+  if (curLeg) {   // 轉乘那班車和「走到轉乘站牌」的粗估時間一起倒數
+    if (typeof curLeg.eta === 'number' && curLeg.eta > 0) curLeg.eta--;
+    if (typeof curLeg.arrive === 'number' && curLeg.arrive > 0) curLeg.arrive--;
+    updateLeg();
+  }
+  if (++sinceLoad >= REFRESH) { sinceLoad = 0; load(); loadLeg(); }
+  else if (updated) check();
+  if (st.every && st.watch.length && updated && ++since >= st.every) { since = 0; say(sortedWatch().map(sentence).join('。') + (curLeg ? '。' + legShort(curLeg) : '')); }
+  updateCards();
+  if (!$('#ov').hidden) showPlate();
+}, 1000);
+
+syncSettings(); renderCards(); srcLine();
+// 已經允許過定位就直接定位；沒允許過就等使用者按按鈕（瀏覽器的權限詢問要由使用者觸發比較清楚）
+(async () => {
+  try {
+    if (window.isSecureContext && navigator.permissions && (await navigator.permissions.query({name:'geolocation'})).state === 'granted') $('#locBtn').click();
+  } catch (e) {}
+})();
+}
+</script>
+</body>

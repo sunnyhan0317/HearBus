@@ -1,0 +1,3 @@
+{
+  "ignore": ["cache.json", "network.json", "public/*", "node_modules/*"]
+}

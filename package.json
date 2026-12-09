@@ -1,0 +1,18 @@
+{
+  "name": "listen-bus",
+  "version": "0.1.0",
+  "private": true,
+  "description": "聽見公車：給視障者的公車到站提醒（TDX 即時資料）",
+  "main": "server.js",
+  "engines": {
+    "node": ">=21.7"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js"
+  },
+  "dependencies": {
+    "node": "^26.14.0",
+    "nodemon": "^3.1.14"
+  }
+}
