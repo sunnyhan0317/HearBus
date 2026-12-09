@@ -15,6 +15,8 @@ const SECRET = (process.env.TDX_CLIENT_SECRET || '').trim();
 const STOP_NAME = (process.env.STOP_NAME || '國立臺北教育大學').trim();
 const RADIUS = Math.min(800, Math.max(100, Number(process.env.RADIUS) || 300));
 const PORT = Number(process.env.PORT) || 3000;
+// 監聽位址：本機開發用 127.0.0.1（只有自己的電腦連得到）；部署到 Render 等平台時設 HOST=0.0.0.0，外面的連線才進得來
+const HOST = (process.env.HOST || '127.0.0.1').trim();
 const LIVE = Boolean(ID && SECRET);
 
 const BASE = 'https://tdx.transportdata.tw/api/basic/v2/Bus';
@@ -647,7 +649,7 @@ server.on('error', e => {
   }
   throw e;
 });
-server.listen(PORT, '127.0.0.1', () => {
-  console.log(`聽見公車：http://localhost:${PORT}`);
+server.listen(PORT, HOST, () => {
+  console.log(HOST === '127.0.0.1' ? `聽見公車：http://localhost:${PORT}` : `聽見公車：監聽 ${HOST}:${PORT}（部署模式，請用平台提供的 HTTPS 網址開啟）`);
   console.log(LIVE ? `即時模式：依使用者位置找站牌，半徑 ${RADIUS} 公尺，每 ${REFRESH} 秒更新` : '模擬模式：.env 沒有填 TDX_CLIENT_ID / TDX_CLIENT_SECRET，資料是假的');
 });
