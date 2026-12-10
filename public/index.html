@@ -360,8 +360,9 @@ function say(text, urgent, focused) {
     } catch(e) {}
   }
 }
-// 查詢中定時提示：開始時唸一次，之後每 5 秒提醒「還在查詢」，盲人才不會以為當機
-// countdown：伺服器忙碌、要等幾秒自動重試時，改成每 10 秒倒數
+// 查詢中定時提示：開始時唸一次，之後每 10 秒提醒「還在查詢」，盲人才不會以為當機
+// （5 秒太吵，10 秒既不會讓人以為當機，也不會一直打斷）
+// countdown：伺服器忙碌、要等幾秒自動重試時，改成每 15 秒倒數
 let busyT = null, busyKind = '';
 function busyStart(kind, first, o = {}) {
   busyStop();
@@ -371,10 +372,10 @@ function busyStart(kind, first, o = {}) {
   busyT = setInterval(() => {
     const sec = Math.round((Date.now() - t0) / 1000);
     if (o.countdown) { const left = o.countdown - sec; if (left > 2) say(`還有 ${left} 秒自動再試`); return; }
-    say(sec <= 6 ? `還在${verb}，請稍等`
-      : sec >= 20 && sec < 25 && o.long !== false ? `還在${verb}，已經 ${sec} 秒。可能是使用的人比較多，請繼續等`
+    say(sec <= 12 ? `還在${verb}，請稍等`
+      : sec >= 20 && sec < 30 && o.long !== false ? `還在${verb}，已經 ${sec} 秒。可能是使用的人比較多，請繼續等`
       : `還在${verb}，已經 ${sec} 秒`);
-  }, o.countdown ? 10000 : (o.every || 5000));
+  }, o.countdown ? 15000 : (o.every || 10000));
 }
 function busyStop(kind) {
   if (kind && busyKind !== kind) return;
@@ -971,9 +972,9 @@ function arrived(passed) {
   }
 }
 function renderRide() {
-  // 還沒找到使用者搭的那台車時，每 10 秒提醒一次「還在找」
+  // 還沒找到使用者搭的那台車時，每 30 秒提醒一次「還在找」（坐車時不需要一直聽）
   if (ride && (ride.phase === 'ride1' || ride.phase === 'ride2') && !ride.found && !ride.early) {
-    if (busyKind !== 'ride') busyStart('ride', '', {verb: '找你搭的那台車', every: 10000, long: false});
+    if (busyKind !== 'ride') busyStart('ride', '', {verb: '找你搭的那台車', every: 30000, long: false});
   } else busyStop('ride');
   if (!ride) return;
   const s = ride.seg.stops, alight = s[ride.n][1], left = ride.n - ride.idx;
