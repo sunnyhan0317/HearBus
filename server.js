@@ -4,6 +4,7 @@
 // GET /api/eta?lat=..&lon=..   查這個位置附近的站牌（半徑 RADIUS 公尺）
 // GET /api/direct?dest=臺北車站[&lat=..&lon=..]  附近站牌有哪些公車直達目的地；沒有直達時找轉乘一次
 // GET /api/legs?q=[{stop,route,dir,src}]  轉乘那班車在轉乘站的剩餘時間
+// GET /api/ride?src=..&route=RouteUID&dir=0  這條路線每台車目前在哪一站（下車提醒）
 // GET /api/raw                 除錯用：看 TDX 回傳的原始欄位
 const http = require('node:http');
 const fs = require('node:fs');
@@ -320,6 +321,30 @@ async function legEtas(legs) {
   return out;
 }
 
+// 一段搭車路程：從上車站到下車站依序經過的站牌（下車提醒用）
+function seg(si, a, b) {
+  const q = net.seqs[si];
+  return { src: q.src, uid: q.uid, dir: q.dir, route: q.name, stops: q.stops.slice(a, b + 1) };
+}
+
+// ---------- 公車目前位置（下車提醒） ----------
+// RealTimeNearStop：每台車目前在哪一站（進站或離站）。同一路線同一方向的所有車一次查完，15 秒內共用
+const rideCache = new Map();
+const RIDE_TTL = 15000;
+async function rideBuses(src, route, dir) {
+  const k = `${src}|${route}|${dir}`, hit = rideCache.get(k);
+  if (hit && Date.now() - hit.at < RIDE_TTL) return hit.buses;
+  const rows = await tdx(`RealTimeNearStop/${src}`, { $filter: `RouteUID eq ${odataStr(route)} and Direction eq ${dir}` });
+  const buses = rows.filter(r => r.PlateNumb && r.PlateNumb !== '-1').map(r => ({
+    plate: r.PlateNumb, stop: r.StopUID, name: zh(r.StopName), seq: r.StopSequence ?? null,
+    event: r.A2EventType ?? null,   // 0 離站、1 進站
+    time: r.GPSTime || r.SrcUpdateTime || null
+  }));
+  rideCache.set(k, { at: Date.now(), buses });
+  if (rideCache.size > 200) rideCache.delete(rideCache.keys().next().value);
+  return buses;
+}
+
 async function plan(loc, dest) {
   const nd = norm(dest);
   if (!nd) throw new Error('請輸入目的地');
@@ -364,7 +389,8 @@ async function plan(loc, dest) {
     return {
       stopId: c.g.id, stopName: c.g.name, dist: c.g.dist, lat: c.g.lat, lon: c.g.lon,
       route: c.r.route, to: c.r.to, eta: c.r.eta, status: c.r.status, walk,
-      mayMiss: c.r.eta != null && c.g.dist != null && c.r.eta < walk
+      mayMiss: c.r.eta != null && c.g.dist != null && c.r.eta < walk,
+      plate: c.r.plate || null   // 下一班車的車牌，上車時用來認出是哪一台
     };
   };
   const start = c => (c.r.eta == null ? null : Math.max(c.r.eta, walkTo(c.g)));
@@ -378,7 +404,7 @@ async function plan(loc, dest) {
     const score = (s0 ?? 3600) + (i - c.from) * RIDE;
     const key = c.r.route + '|' + net.seqs[c.si].dir;
     const old = directBest.get(key);
-    if (!old || score < old.score) directBest.set(key, { score, opt: { ...board(c), alight: net.seqs[c.si].stops[i][1], stops: i - c.from } });
+    if (!old || score < old.score) directBest.set(key, { score, opt: { ...board(c), alight: net.seqs[c.si].stops[i][1], stops: i - c.from, ride: seg(c.si, c.from, i) } });
   }
   const direct = [...directBest.values()].sort((a, b) => a.score - b.score).map(x => x.opt);
 
@@ -402,13 +428,14 @@ async function plan(loc, dest) {
             best.set(key, {
               score, opt: {
                 ...board(c),
-                alight: A.stops[j][1], stops: j - c.from,
+                alight: A.stops[j][1], stops: j - c.from, ride: seg(c.si, c.from, j),
                 transfer: {
                   route: B.name, board: B.stops[t.j][1], walk: t.walk, sameStop: t.walk <= XFER_NEAR,
                   leg: { stop: B.stops[t.j][0], route: B.uid, dir: B.dir, src: B.src },
                   arrive: s0 == null ? null : Math.round(s0 + (j - c.from) * RIDE + t.walk / WALK),   // 粗估幾秒後走到轉乘站牌
                   lat: B.stops[t.j][2], lon: B.stops[t.j][3],
-                  alight: B.stops[k][1], stops: k - t.j, to: B.stops[B.stops.length - 1][1]
+                  alight: B.stops[k][1], stops: k - t.j, to: B.stops[B.stops.length - 1][1],
+                  ride: seg(sj, t.j, k)
                 },
                 minutes: Math.round(((s0 ?? 0) + (j - c.from) * RIDE + t.walk / WALK + (k - t.j) * RIDE) / 60)
               }
@@ -618,6 +645,14 @@ const server = http.createServer(async (req, res) => {
       if (legs.some(l => !SOURCES.includes(l.src))) throw 0;
     } catch { return json(res, 400, { error: '參數格式錯誤' }); }
     try { return json(res, 200, { legs: await legEtas(legs), refresh: REFRESH }); }
+    catch (e) { return json(res, 502, { error: e.message }); }
+  }
+  if (u.pathname === '/api/ride') {   // 下車提醒：這條路線這個方向的每台車目前在哪一站
+    if (!LIVE) return json(res, 400, { error: '模擬模式沒有公車位置資料' });
+    const src = u.searchParams.get('src'), route = (u.searchParams.get('route') || '').slice(0, 40);
+    const dir = Number(u.searchParams.get('dir')) === 1 ? 1 : 0;
+    if (!SOURCES.includes(src) || !route) return json(res, 400, { error: '參數格式錯誤' });
+    try { return json(res, 200, { buses: await rideBuses(src, route, dir), at: new Date().toISOString() }); }
     catch (e) { return json(res, 502, { error: e.message }); }
   }
   if (u.pathname === '/api/raw') {

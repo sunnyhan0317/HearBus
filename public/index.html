@@ -34,6 +34,8 @@ details.panel>summary,.logbox>summary{font-size:20px;font-weight:900;cursor:poin
 .logbox{margin-top:14px}.logbox>summary{font-size:16px}
 .msg{font-size:18px;font-weight:700;margin:4px 0 12px}
 .msg:empty{display:none}
+.bigst{font-size:clamp(34px,7vw,56px);font-weight:900;line-height:1.1;margin:4px 0 8px}
+#boardRow .big{margin:0}
 h2{font-size:24px;line-height:1.2;margin:0 0 6px;font-weight:900}
 h3{font-size:18px;margin:22px 0 6px}
 .hint{margin:0 0 12px;color:var(--mute);font-size:15px}
@@ -124,12 +126,30 @@ ol.log li.u span{color:var(--red);font-weight:700}
 
 <main class="band">
   <div class="wrap flow">
+    <!-- 搭車中：按「我上了」之後出現，提醒下車 -->
+    <section class="panel waitp" id="sRide" aria-labelledby="h-ride" hidden>
+      <h2 id="h-ride" tabindex="-1">搭車中</h2>
+      <p class="bigst" id="rideBig"></p>
+      <p class="stopline" id="rideLine"></p>
+      <div class="plan" id="xferBox" hidden>
+        <p id="xferLine"></p>
+        <button class="btn pri big" id="board2" type="button">我上車了</button>
+        <a class="btn" id="xferWalk2" href="#" target="_blank" rel="noopener" hidden>帶我走到轉乘站牌</a>
+      </div>
+      <div class="row">
+        <button class="btn pri" id="rideNow" type="button">還有幾站</button>
+        <button class="btn" id="rideEnd" type="button">結束下車提醒</button>
+      </div>
+      <p class="hint" id="rideSrc"></p>
+    </section>
+
     <!-- 等車中：選了公車才出現，出現時放在最上面 -->
     <section class="panel waitp" id="sWait" aria-labelledby="h-wait" hidden>
       <h2 id="h-wait" tabindex="-1">等車中</h2>
       <p class="stopline" id="stopline"></p>
       <div class="plan" id="planBox" hidden><p id="planLine"></p><p class="leg" id="planLeg" hidden></p></div>
       <div class="cards" id="cards"></div>
+      <div class="row" id="boardRow" hidden></div>
       <div class="row">
         <button class="btn pri" id="now" type="button">現在還要多久</button>
         <button class="btn" id="detailBtn" type="button">聽完整行程</button>
@@ -146,7 +166,8 @@ ol.log li.u span{color:var(--red);font-weight:700}
       <h2 id="h-loc">找附近站牌</h2>
       <button class="btn pri big" id="locBtn" type="button">找我附近的站牌</button>
       <p class="hint" id="locMsg">用手機定位，找出你附近的公車站牌。</p>
-      <label class="chk"><input type="checkbox" id="srChk"> 我有開螢幕閱讀器（VoiceOver 或 TalkBack）</label>
+      <label class="chk"><input type="checkbox" id="srChk" aria-describedby="srHint"> 我有開螢幕閱讀器（VoiceOver 或 TalkBack）</label>
+      <p class="hint" id="srHint">勾選後網頁不會自己出聲，改由螢幕閱讀器唸。沒有開螢幕閱讀器請不要勾。</p>
       <button class="btn small" id="simBtn" type="button">測試用：模擬在教育大學門口</button>
     </section>
 
@@ -178,7 +199,7 @@ ol.log li.u span{color:var(--red);font-weight:700}
       <fieldset>
         <legend>播報方式</legend>
         <label class="radio"><input type="radio" name="mode" id="m-tts" value="tts"> <span>網頁自己唸 <small>沒有開螢幕閱讀器時用</small></span></label>
-        <label class="radio"><input type="radio" name="mode" id="m-sr" value="sr"> <span>交給螢幕閱讀器 <small>開著 VoiceOver、TalkBack 時用，避免兩個聲音同時講</small></span></label>
+        <label class="radio"><input type="radio" name="mode" id="m-sr" value="sr"> <span>交給螢幕閱讀器 <small>開著 VoiceOver、TalkBack 時用。網頁不會自己出聲</small></span></label>
       </fieldset>
       <div class="field">
         <label for="th">剩幾分鐘時提醒</label>
@@ -274,10 +295,29 @@ const label = s => towards(s) || (s.routes.length ? s.routes.slice(0, 3).map(x =
 const distText = s => s.dist != null ? '約 ' + Math.round(s.dist) + ' 公尺' : '';
 
 // ---- speaking ----
-let unlocked = false;
-const unlock = () => { unlocked = true; };
-document.addEventListener('pointerdown', unlock, {once:true});
-document.addEventListener('keydown', unlock, {once:true});
+// 手機瀏覽器（特別是 iPhone）規定：網頁語音要先在使用者「點一下」的當下唸過一次，之後才能自己出聲。
+// 所以第一次點擊或按鍵時，先唸一段聽不到的空白，把語音引擎打開
+let unlocked = false, voice = null;
+const TTS = 'speechSynthesis' in window;
+function pickVoice() {   // 指定中文語音：有些手機沒指定時會用英文語音唸中文，或直接不出聲
+  if (!TTS) return;
+  const vs = speechSynthesis.getVoices();
+  voice = vs.find(v => /zh[-_]TW/i.test(v.lang)) || vs.find(v => /zh[-_](HK|Hant)/i.test(v.lang)) || vs.find(v => /^zh/i.test(v.lang)) || null;
+}
+if (TTS) { pickVoice(); speechSynthesis.addEventListener?.('voiceschanged', pickVoice); }
+function unlock() {
+  if (unlocked) return;
+  unlocked = true;
+  if (!TTS || st.mode === 'sr') return;
+  try {
+    const u = new SpeechSynthesisUtterance(' ');
+    u.volume = 0;
+    speechSynthesis.speak(u);
+  } catch (e) {}
+}
+document.addEventListener('pointerdown', unlock, true);
+document.addEventListener('keydown', unlock, true);
+document.addEventListener('click', unlock, true);
 const pad = n => String(n).padStart(2, '0');
 const hms = d => pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
 // 只用一種聲音：網頁語音，或交給螢幕閱讀器，避免兩個聲音同時講
@@ -295,11 +335,14 @@ function say(text, urgent, focused) {
     reg.textContent = '';
     setTimeout(() => { reg.textContent = text; }, 80);
   }
-  else if (unlocked && 'speechSynthesis' in window) {
+  else if (unlocked && TTS) {
     try {
-      if (urgent) speechSynthesis.cancel();
+      // Chrome 有時語音引擎會卡在暫停或一直排隊，先恢復；排太多句也先清掉，避免越唸越落後
+      if (urgent || speechSynthesis.pending) speechSynthesis.cancel();
+      if (speechSynthesis.paused) speechSynthesis.resume();
       const u = new SpeechSynthesisUtterance(text);
-      u.lang = 'zh-TW'; u.rate = 1;
+      u.lang = voice?.lang || 'zh-TW'; u.rate = 1;
+      if (voice) u.voice = voice;
       speechSynthesis.speak(u);
     } catch(e) {}
   }
@@ -325,6 +368,8 @@ function renderRoutes() {
 function renderCards() {
   const s = stopObj();
   $('#sWait').hidden = !st.watch.length;   // 有在等的公車才顯示「等車中」
+  renderBoard();
+  keepAwake(!!(ride || st.watch.length));
   $('#stopline').innerHTML = s ? `<b>${esc(s.name)}</b>，${esc(label(s))}${s.dist != null ? '，' + distText(s) : ''}` : '';
   const ok = s && Number.isFinite(s.lat) && Number.isFinite(s.lon);
   $('#walkBtn').hidden = !ok;
@@ -376,7 +421,7 @@ function check() {
   for (const r of st.watch) {
     const k = key(r), i = info(r), p = prev[k];
     if (p !== undefined && !i.off) {
-      if (p > 60 && i.t <= 60) { buzz([600, 200, 600, 200, 600]); say(r + ' 即將進站，請準備上車', true); }
+      if (p > 60 && i.t <= 60) { buzz([600, 200, 600, 200, 600]); say(r + ' 即將進站，請準備上車' + (trip?.rides[r] ? `。上車後按「我上了 ${r}」` : ''), true); }
       else if (p > st.th * 60 && i.t <= st.th * 60) { buzz([300, 150, 300]); say(r + ' ' + i.st + '到站，請準備', true); }
     }
     prev[k] = i.t;
@@ -498,11 +543,15 @@ $('#stopBtn').addEventListener('click', () => {
   if (!$('#sTrip').hidden) $('#dest').focus();
 });
 document.querySelectorAll('input[name=mode]').forEach(i => i.addEventListener('change', () => { st.mode = i.value; save(); syncSettings(); }));
-$('#srChk').addEventListener('change', e => { st.mode = e.target.checked ? 'sr' : 'tts'; save(); syncSettings(); });
+$('#srChk').addEventListener('change', e => { st.mode = e.target.checked ? 'sr' : 'tts'; save(); syncSettings(); say(e.target.checked ? '已改成交給螢幕閱讀器，網頁不會自己出聲' : '已改成網頁自己唸'); });
 $('#th').addEventListener('change', e => { st.th = +e.target.value; save(); updateCards(); });
 $('#every').addEventListener('change', e => { st.every = +e.target.value; save(); });
 $('#vib').addEventListener('change', e => { st.vib = e.target.checked; save(); });
-$('#test').addEventListener('click', () => { unlocked = true; buzz(200); say('語音測試：235，4 分鐘後進站'); });
+$('#test').addEventListener('click', () => {
+  unlock(); buzz(200);
+  if (!TTS && st.mode !== 'sr') { say('這個瀏覽器不支援網頁語音，請改用螢幕閱讀器', true); return; }
+  say('語音測試：235，4 分鐘後進站');
+});
 
 // ---- Google 地圖 ----
 $('#walkBtn').addEventListener('click', () => say('正在開啟 Google 地圖步行導航'));
@@ -607,7 +656,7 @@ async function loadLeg() {
 }
 function showPlan(text, walkTo, leg) {
   curLeg = leg ? {...leg} : null;
-  if (!text) curPlan = '';
+  if (!text) { curPlan = ''; trip = null; }
   updateLeg();
   $('#planBox').hidden = !text;
   $('#planLine').textContent = text ? '行程：' + text : '';
@@ -648,6 +697,7 @@ $('#tripRes').addEventListener('click', e => {
     st.watch = [o.route];
     showPlan(`${o.route} 坐 ${o.stops} 站到 ${o.alight}，${xferHow(x)}，坐 ${x.stops} 站到 ${x.alight}`, !x.sameStop && Number.isFinite(x.lat) ? x : null, x);
     curPlan = xferFull(o);
+    trip = {kind: 'xfer', rides: {[o.route]: {...o.ride, plate: o.plate}}, x};
     msg = `開始等 ${o.route}，${tripWhen(o)}。請到 ${nm(o.stopName)} 站牌，${dirShort(o)}，${distOf(o)}。坐 ${o.stops} 站，${xferHow(x)}。`;
   } else {
     // 同一個站牌上其他也直達的路線一起等，哪一班先來就搭哪一班
@@ -655,13 +705,14 @@ $('#tripRes').addEventListener('click', e => {
     st.watch = [o.route, ...same.filter(r => r !== o.route)];
     const others = st.watch.slice(1);
     showPlan(`搭 ${st.watch.join(' 或 ')}，坐約 ${o.stops} 站到 ${o.alight}`, null);
+    trip = {kind: 'direct', rides: Object.fromEntries(lastTrip.filter(x => x.stopId === o.stopId && x.ride).map(x => [x.route, {...x.ride, plate: x.plate}]))};
     curPlan = directFull(o) + (others.length ? `${others.join('、')} 也會到，哪一班先來就搭哪一班。` : '');
     msg = `開始等 ${o.route}，${tripWhen(o)}。請到 ${nm(o.stopName)} 站牌，${dirShort(o)}，${distOf(o)}。` + (others.length ? `也會提醒 ${others.join('、')}。` : '');
   }
   for (const r of st.watch) prev[key(r)] = info(r).t;
   save(); renderStops(); renderRoutes(); renderCards();
   $('#h-wait').focus();
-  say(msg + (hinted ? '' : '要聽完整行程，按「聽完整行程」。'));
+  say(msg + (hinted ? '' : '要聽完整行程，按「聽完整行程」。上車後按「我上了」，會提醒你下車。'));
   hinted = true;
 });
 $('#detailBtn').addEventListener('click', () => {
@@ -676,6 +727,179 @@ $('#gmapBtn').addEventListener('click', () => {
   say('正在開啟 Google 地圖');
   const w = window.open(url, '_blank', 'noopener');
   if (w === null) location.href = url;
+});
+
+// ---- 下車提醒 ----
+// 上車後追蹤使用者搭的那台車（TDX 每台車目前在哪一站），快到下車站時提醒；手機定位當作輔助
+let trip = null;   // 選好的方案：{kind, rides:{路線: 沿途站牌}, x: 轉乘資訊}
+let ride = null;   // 搭車中：{seg, route, plate, idx, ev, phase, n, timer, gps}
+let wake = null;
+const RIDE_POLL = 20000;   // 每 20 秒查一次公車位置（約每分鐘 3 次 TDX 呼叫，搭車時會暫停查附近站牌）
+async function keepAwake(on) {   // 等車、搭車時讓螢幕不要自動關掉，避免提醒停住
+  try {
+    if (on && !wake && 'wakeLock' in navigator && document.visibilityState === 'visible') {
+      wake = await navigator.wakeLock.request('screen');
+      wake.addEventListener('release', () => { wake = null; });
+    } else if (!on && wake) { await wake.release(); wake = null; }
+  } catch (e) {}
+}
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') keepAwake(!!(ride || st.watch.length)); });
+function metersTo(a, b, c, d) {
+  const r = x => x * Math.PI / 180, h = Math.sin(r(c - a) / 2) ** 2 + Math.cos(r(a)) * Math.cos(r(c)) * Math.sin(r(d - b) / 2) ** 2;
+  return 2 * 6371000 * Math.asin(Math.sqrt(h));
+}
+function renderBoard() {
+  const routes = trip ? st.watch.filter(r => trip.rides[r]) : [];
+  $('#boardRow').hidden = !routes.length;
+  $('#boardRow').innerHTML = routes.map(r => `<button class="btn pri big" type="button" data-board="${esc(r)}">我上了 ${esc(r)}</button>`).join('');
+}
+$('#boardRow').addEventListener('click', e => {
+  const b = e.target.closest('[data-board]'); if (!b || !trip) return;
+  const r = b.dataset.board, seg = trip.rides[r];
+  startRide(seg, r, find(r)?.plate || seg.plate || null, 'ride1');
+});
+function startRide(seg, route, plate, phase) {
+  ride = {seg, route, plate, idx: 0, ev: 1, p: 0, phase, n: seg.stops.length - 1, timer: null, gps: null, said: -1, found: false, err: ''};
+  st.watch = []; save(); renderRoutes(); renderCards();
+  $('#xferBox').hidden = true;
+  $('#sRide').hidden = false;
+  $('#rideEnd').textContent = '結束下車提醒';
+  renderRide();
+  $('#h-ride').focus();
+  say(`開始下車提醒。坐 ${ride.n} 站，到 ${nm(seg.stops[ride.n][1])} 下車。快到的時候會提醒你。`);
+  keepAwake(true);
+  // 有真的定位時，用手機 GPS 輔助判斷到了哪一站（模擬位置時不用）
+  if (loc && !loc.sim && navigator.geolocation && window.isSecureContext) {
+    ride.gps = navigator.geolocation.watchPosition(onRideGps, () => {}, {enableHighAccuracy: true, maximumAge: 5000});
+  }
+  pollRide();
+}
+function stopRideTracking() {
+  if (!ride) return;
+  clearTimeout(ride.timer);
+  if (ride.gps != null) navigator.geolocation.clearWatch(ride.gps);
+  ride.gps = null; ride.timer = null;
+}
+const segPos = b => {
+  let i = ride.seg.stops.findIndex(([u]) => u === b.stop);
+  if (i < 0) i = ride.seg.stops.findIndex(([, n]) => nm(n) === nm(b.name));
+  return i;
+};
+async function pollRide() {
+  if (!ride || ride.phase === 'xfer' || ride.phase === 'done') return;
+  clearTimeout(ride.timer);
+  const r = ride;
+  try {
+    const q = new URLSearchParams({src: r.seg.src, route: r.seg.uid, dir: r.seg.dir});
+    const res = await fetch('/api/ride?' + q, {cache: 'no-store'});
+    const j = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(j.error || 'HTTP ' + res.status);
+    if (ride !== r) return;
+    let bus = r.plate ? j.buses.find(b => b.plate === r.plate) : null;
+    if (!bus && !r.found) {
+      // 還不知道是哪一台：找剛到上車站、或剛離開上車站的車
+      const near = j.buses.map(b => ({b, i: segPos(b)})).filter(x => x.i >= 0 && x.i <= 2).sort((a, b) => a.i - b.i || (a.b.event === 0) - (b.b.event === 0));
+      if (near.length) bus = near[0].b;
+    }
+    if (bus) {
+      if (!r.found) { r.found = true; r.plate = bus.plate; }
+      const i = segPos(bus);
+      if (i >= 0) advance(i, bus.event);
+    }
+    r.err = '';
+    r.updated = new Date();
+  } catch (e) { r.err = e.message; }
+  if (ride === r) { renderRide(); if (ride.phase === 'ride1' || ride.phase === 'ride2') ride.timer = setTimeout(pollRide, RIDE_POLL); }
+}
+function onRideGps(p) {
+  if (!ride || (ride.phase !== 'ride1' && ride.phase !== 'ride2') || p.coords.accuracy > 60) return;
+  let best = -1, bd = 40;   // 40 公尺內算「在這個站」
+  ride.seg.stops.forEach(([, , la, lo], i) => {
+    if (i < ride.idx || !Number.isFinite(la)) return;
+    const d = metersTo(p.coords.latitude, p.coords.longitude, la, lo);
+    if (d < bd) { bd = d; best = i; }
+  });
+  if (best >= 0) { advance(best, 1); renderRide(); }
+}
+// 公車到了第 i 站（ev：1 進站、0 離站）。只往前走，資料延遲或 GPS 跳動時不倒退
+function advance(i, ev) {
+  const p = i + (ev === 0 ? 0.5 : 0);
+  if (p <= ride.p) return;
+  ride.p = p; ride.idx = i; ride.ev = ev;
+  const left = ride.n - i, alight = nm(ride.seg.stops[ride.n][1]);
+  if (left <= 0) { arrived(ev === 0); return; }
+  if (left === ride.said) return;
+  ride.said = left;
+  if (left === 1) { buzz([400, 150, 400, 150, 400]); say(`下一站就是 ${alight}，請按下車鈴，準備下車`, true); }
+  else if (left <= 3) say(`還有 ${left} 站到 ${alight}`);
+}
+function arrived(passed) {
+  const alight = nm(ride.seg.stops[ride.n][1]);
+  stopRideTracking();
+  buzz([700, 200, 700, 200, 700]);
+  const head = passed ? `公車可能已經離開 ${alight} 了，請在下一站下車。` : `到 ${alight} 了，請下車。`;
+  if (ride.phase === 'ride1' && trip?.kind === 'xfer') {
+    const x = trip.x;
+    ride.phase = 'xfer';
+    if (curLeg) curLeg.arrive = Math.round((x.walk || 0) / 0.8);   // 已經到轉乘站，接不接得上只看剩下的步行時間
+    $('#xferBox').hidden = false;
+    $('#board2').textContent = `我上了 ${x.route}`;
+    $('#xferWalk2').hidden = x.sameStop || !Number.isFinite(x.lat);
+    if (!$('#xferWalk2').hidden) $('#xferWalk2').href = `https://www.google.com/maps/dir/?api=1&destination=${x.lat},${x.lon}&travelmode=walking&dir_action=navigate`;
+    renderRide();
+    say(head + `接著${x.sameStop ? '在同一個站牌' : '走 ' + Math.round(x.walk) + ' 公尺到 ' + nm(x.board) + ' 站牌，可能要過馬路，'}轉搭 ${x.route}。${curLeg ? legShort(curLeg) + '。' : ''}上車後按「我上了 ${x.route}」。`, true);
+    loadLeg();
+  } else {
+    ride.phase = 'done';
+    $('#rideEnd').textContent = '結束行程';
+    renderRide();
+    say(head + '行程結束。', true);
+  }
+}
+function renderRide() {
+  if (!ride) return;
+  const s = ride.seg.stops, alight = s[ride.n][1], left = ride.n - ride.idx;
+  if (ride.phase === 'xfer') {
+    $('#rideBig').textContent = `轉乘 ${trip.x.route}`;
+    $('#rideLine').textContent = `${trip.x.sameStop ? '在同一個站牌' : `走約 ${Math.round(trip.x.walk)} 公尺到 ${trip.x.board} 站牌`}轉搭 ${trip.x.route}，坐 ${trip.x.stops} 站到 ${trip.x.alight}`;
+    $('#xferLine').textContent = curLeg ? `${curLeg.route}：${legWhen(curLeg)}` : '';
+    $('#rideSrc').textContent = '';
+    return;
+  }
+  if (ride.phase === 'done') {
+    $('#rideBig').textContent = '已到達';
+    $('#rideLine').textContent = `${ride.route} 已到 ${alight}`;
+    $('#rideSrc').textContent = '';
+    return;
+  }
+  $('#rideBig').textContent = left === 1 ? '下一站下車' : `還有 ${left} 站`;
+  $('#rideLine').textContent = `搭 ${ride.route}，到 ${alight} 下車。現在${ride.ev === 0 ? '剛離開' : '在'} ${s[ride.idx][1]}`;
+  $('#rideSrc').textContent = ride.err ? '公車位置暫時無法更新，會繼續重試' + (ride.gps != null ? '，也會用手機定位判斷' : '')
+    : !ride.found ? '正在找你搭的那台車…' + (ride.gps != null ? '（也會用手機定位判斷）' : '')
+    : `車牌 ${ride.plate}，${ride.updated ? hms(ride.updated) + ' 更新' : ''}`;
+}
+$('#board2').addEventListener('click', () => {
+  if (!ride || !trip?.x?.ride) return;
+  startRide(trip.x.ride, trip.x.route, null, 'ride2');
+});
+$('#rideNow').addEventListener('click', () => {
+  if (!ride) return;
+  const alight = nm(ride.seg.stops[ride.n][1]);
+  if (ride.phase === 'xfer') { say(`請轉搭 ${trip.x.route}。${curLeg ? legShort(curLeg) : ''}`); return; }
+  if (ride.phase === 'done') { say(`已經到 ${alight}`); return; }
+  const left = ride.n - ride.idx;
+  say(!ride.found && ride.idx === 0 ? `還在找你搭的那台車。坐 ${ride.n} 站到 ${alight}` :
+    `現在${ride.ev === 0 ? '剛離開' : '在'} ${nm(ride.seg.stops[ride.idx][1])}，${left === 1 ? '下一站就要下車' : `還有 ${left} 站到 ${alight}`}`);
+});
+$('#rideEnd').addEventListener('click', () => {
+  stopRideTracking();
+  ride = null; trip = null; curLeg = null; curPlan = '';
+  $('#sRide').hidden = true;
+  showPlan('', null);
+  keepAwake(false);
+  sinceLoad = REFRESH;   // 馬上重新查附近站牌
+  say('已結束。可以輸入新的目的地');
+  if (!$('#sTrip').hidden) $('#dest').focus();
 });
 
 // ---- big plate ----
@@ -716,7 +940,7 @@ setInterval(() => {
     if (typeof curLeg.arrive === 'number' && curLeg.arrive > 0) curLeg.arrive--;
     updateLeg();
   }
-  if (++sinceLoad >= REFRESH) { sinceLoad = 0; load(); loadLeg(); }
+  if (++sinceLoad >= REFRESH) { sinceLoad = 0; if (!ride) load(); loadLeg(); if (ride?.phase === 'xfer') renderRide(); }
   else if (updated) check();
   if (st.every && st.watch.length && updated && ++since >= st.every) { since = 0; say(sortedWatch().map(sentence).join('。') + (curLeg ? '。' + legShort(curLeg) : '')); }
   updateCards();
