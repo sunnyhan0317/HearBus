@@ -5,6 +5,7 @@
 // GET /api/direct?dest=臺北車站[&lat=..&lon=..]  附近站牌有哪些公車直達目的地；沒有直達時找轉乘一次
 // GET /api/legs?q=[{stop,route,dir,src}]  轉乘那班車在轉乘站的剩餘時間
 // GET /api/ride?src=..&route=RouteUID&dir=0  這條路線每台車目前在哪一站（下車提醒）
+// GET /api/status              TDX 呼叫額度使用情形（每分鐘上限、排隊數）
 // GET /api/raw                 除錯用：看 TDX 回傳的原始欄位
 const http = require('node:http');
 const fs = require('node:fs');
@@ -22,6 +23,7 @@ const HOST = (process.env.HOST || (process.env.RENDER ? '0.0.0.0' : '127.0.0.1')
 const LIVE = Boolean(ID && SECRET);
 
 const BASE = 'https://tdx.transportdata.tw/api/basic/v2/Bus';
+const ADV = 'https://tdx.transportdata.tw/api/advanced/v2/Bus';
 const TOKEN_URL = 'https://tdx.transportdata.tw/auth/realms/TDXConnect/protocol/openid-connect/token';
 // 大臺北公車包含臺北市、新北市的市區公車，1550A 這類屬於公路客運（InterCity）
 const SOURCES = ['City/Taipei', 'City/NewTaipei', 'InterCity'];
@@ -63,40 +65,81 @@ async function getToken() {
   tokenExp = Date.now() + Math.max(60, (j.expires_in || 3600) - 300) * 1000; // 提早 5 分鐘換新
   return token;
 }
-// TDX 有呼叫次數上限（超過會回 HTTP 429），所以所有呼叫排隊，每次至少間隔 GAP 毫秒。
-// TDX 每次回應都會附上 x-ratelimit-limit-minute（每分鐘幾次），讀到後自動調整間隔，
-// 例如每分鐘 5 次 → 每 12 秒才呼叫一次
-// 啟動時先用 .env 的 TDX_PER_MINUTE（預設 5）決定間隔，讀到 TDX 回傳的實際上限後再自動調整
+// TDX 有呼叫次數上限（超過會回 HTTP 429）。這裡用「任何 61 秒內最多 perMinute 次」來控制：
+// 額度還有剩就馬上呼叫（不必每次等 12 秒），用完才排隊等。
+// 排隊分兩種優先順序：使用者正在等的查詢（USER）先走，背景下載路網、站牌、路線終點（BG）在後面。
+// 使用者的查詢預估要等太久（超過 MAX_WAIT）就直接回「人太多」，不要讓請求越積越多
+// 啟動時先用 .env 的 TDX_PER_MINUTE（預設 5），讀到 TDX 回傳的實際上限後再自動調整
 const START_LIMIT = Math.max(1, Number(process.env.TDX_PER_MINUTE) || 5);
-let GAP = Math.ceil(60000 / START_LIMIT) + 250, perMinute = START_LIMIT;
+const USER = 0, BG = 1;
+const WINDOW = 61000, MIN_GAP = 250, MAX_WAIT = 20000;   // 使用者最多排隊 20 秒，超過就請他稍後再試（前端會自動重試）
+let perMinute = START_LIMIT;
+const RESERVE_MAX = 2;
+let RESERVE = Math.min(RESERVE_MAX, START_LIMIT - 1);
+const recent = [];            // 最近 61 秒內每次呼叫的時間
+const queue = [[], []];       // [使用者, 背景]
+let pumpTimer = null;
 function learnLimit(res) {
   const lim = Number(res.headers.get('x-ratelimit-limit-minute'));
   if (lim > 0 && lim !== perMinute) {
     perMinute = lim;
-    GAP = Math.ceil(60000 / lim) + 250;
-    console.log(`TDX 每分鐘上限 ${lim} 次，呼叫間隔調整為 ${(GAP / 1000).toFixed(1)} 秒`);
+    RESERVE = Math.min(RESERVE_MAX, lim - 1);
+    console.log(`TDX 每分鐘上限 ${lim} 次`);
+  }
+  // 同一組金鑰可能也在別的地方使用（例如另一台伺服器），TDX 說剩下的次數比我們算的少，就照 TDX 的
+  const rem = res.headers.get('x-ratelimit-remaining-minute');
+  if (rem != null && Number.isFinite(+rem)) {
+    prune();
+    while (recent.length < perMinute - Number(rem)) recent.push(Date.now());
+    recent.sort((a, b) => a - b);
   }
 }
-const sleep = ms => new Promise(r => setTimeout(r, ms));
-let gate = Promise.resolve(), lastCall = 0;
-function throttle() {
-  const turn = gate.then(async () => {
-    const wait = lastCall + GAP - Date.now();
-    if (wait > 0) await sleep(wait);
-    lastCall = Date.now();
-  });
-  gate = turn.catch(() => {});
-  return turn;
+function prune() { const t = Date.now() - WINDOW; while (recent.length && recent[0] <= t) recent.shift(); }
+function slotWait() {
+  prune();
+  const gap = recent.length ? recent[recent.length - 1] + MIN_GAP - Date.now() : 0;
+  if (recent.length < perMinute) return Math.max(0, gap);
+  return Math.max(gap, recent[recent.length - perMinute] + WINDOW - Date.now());
 }
+// 預估排在後面的使用者查詢要等多久（毫秒）
+function estimateWait() {
+  prune();
+  const k = recent.length + queue[USER].length - perMinute;   // 前面還要先用掉幾次
+  if (k < 0) return 0;
+  if (k < recent.length) return Math.max(0, recent[k] + WINDOW - Date.now());
+  return Math.ceil((k - recent.length + 1) / perMinute) * WINDOW;
+}
+function pump() {
+  clearTimeout(pumpTimer); pumpTimer = null;
+  for (;;) {
+    const q = queue[USER].length ? queue[USER] : queue[BG].length ? queue[BG] : null;
+    if (!q) return;
+    let w = Math.max(slotWait(), coolUntil - Date.now());
+    // 背景工作只用到「上限減 RESERVE」，留幾次給隨時可能進來的使用者
+    if (q === queue[BG] && recent.length >= perMinute - RESERVE) w = Math.max(w, recent[recent.length - (perMinute - RESERVE)] + WINDOW - Date.now(), 50);
+    if (w > 0) { pumpTimer = setTimeout(pump, w); return; }
+    recent.push(Date.now());
+    q.shift()();
+  }
+}
+function throttle(prio) {
+  if (prio === USER) {
+    const w = Math.max(estimateWait(), coolUntil - Date.now());
+    if (w > MAX_WAIT) return Promise.reject(busyError(w));
+  }
+  return new Promise(resolve => { queue[prio].push(resolve); pump(); });
+}
+const busyError = w => Object.assign(new Error(`現在查詢的人比較多，請約 ${Math.ceil(w / 1000)} 秒後再試`), { busy: true, retry: Math.ceil(w / 1000) });
+const status = () => { prune(); return { perMinute, usedLastMinute: recent.length, waitingUser: queue[USER].length, waitingBackground: queue[BG].length }; };
 // 被限流（429）時暫停呼叫一段時間，不要一直重試，以免把額度用得更兇
 let coolUntil = 0;
 const coolError = () => new Error(`TDX 呼叫次數到上限，約 ${Math.ceil((coolUntil - Date.now()) / 1000)} 秒後再試`);
-async function tdx(p, params = {}) {
-  if (Date.now() < coolUntil) throw coolError();
-  const url = `${BASE}/${p}?${new URLSearchParams({ ...params, $format: 'JSON' })}`;
+async function tdx(p, params = {}, prio = USER) {
+  if (prio === USER && Date.now() + MAX_WAIT < coolUntil) throw coolError();
+  // NearBy 這類進階 API 在 /api/advanced 底下
+  const url = `${p.startsWith('adv:') ? ADV + '/' + p.slice(4) : BASE + '/' + p}?${new URLSearchParams({ ...params, $format: 'JSON' })}`;
   const auth = 'Bearer ' + await getToken();
-  await throttle();
-  if (Date.now() < coolUntil) throw coolError();
+  await throttle(prio);
   const res = await fetch(url, { headers: { authorization: auth } });
   learnLimit(res);
   if (res.status === 429) {
@@ -133,7 +176,60 @@ function saveCache() {
   }, 1000);
 }
 
+const CELL = 0.002;   // 約 200 公尺一格，用來找附近的站牌
+const cellOf = (lat, lon) => Math.round(lat / CELL) + ',' + Math.round(lon / CELL);
+// 全部站牌（含方向 Bearing）一次下載存成 stops.json，每 7 天更新一次（站牌很少變動）。
+// 有這份資料後，找附近站牌完全在本機計算，不用呼叫 TDX；還沒下載好之前，才改用逐一查詢
+const STOPS_FILE = path.join(__dirname, 'stops.json');
+const STOPS_TTL = 7 * 24 * 3600 * 1000;
+let stopList = null, stopGrid = null, stopsLoading = null;
+function indexStops(list) {
+  const g = new Map();
+  for (const p of list) {
+    if (!Number.isFinite(p[4])) continue;
+    const c = cellOf(p[4], p[5]);
+    if (!g.has(c)) g.set(c, []);
+    g.get(c).push(p);
+  }
+  return g;
+}
+function loadStops() {
+  if (stopList && Date.now() - stopList.at < STOPS_TTL) return;
+  if (stopsLoading || !LIVE) return;
+  stopsLoading = (async () => {
+    console.log('下載全部站牌中（每個來源 1 次呼叫，背景進行）…');
+    const list = [];
+    for (const src of SOURCES) {
+      const base = { $top: 200000 };
+      let rows;
+      try { rows = await tdx(`Stop/${src}`, { ...base, $select: 'StopUID,StopName,StopPosition,Bearing' }, BG); }
+      catch (e) { if (!/HTTP 400/.test(e.message)) throw e; rows = await tdx(`Stop/${src}`, base, BG); }
+      // [StopUID, 來源, 站名, 方向, 緯度, 經度]
+      for (const r of rows) list.push([r.StopUID, src, zh(r.StopName), r.Bearing || '', r.StopPosition?.PositionLat ?? null, r.StopPosition?.PositionLon ?? null]);
+      console.log(`  站牌 ${src}：${rows.length} 個`);
+    }
+    stopList = { at: Date.now(), list };
+    stopGrid = indexStops(list);
+    fs.writeFile(STOPS_FILE, JSON.stringify(stopList), err => { if (err) console.warn('[stops] 無法寫入：', err.message); });
+  })().catch(e => console.warn('[stops]', e.message)).finally(() => { stopsLoading = null; });
+}
+try { stopList = JSON.parse(fs.readFileSync(STOPS_FILE, 'utf8')); stopGrid = indexStops(stopList.list); console.log(`已載入站牌（${stopList.list.length} 個）`); } catch { stopList = null; }
+// 本機找附近站牌：RADIUS 公尺內，用 200 公尺一格的格子只看附近幾格
+function localPoles(loc) {
+  const [cy, cx] = cellOf(loc.lat, loc.lon).split(',').map(Number);
+  const span = Math.ceil(RADIUS / 200) + 1, out = [];
+  for (let dy = -span; dy <= span; dy++) for (let dx = -span; dx <= span; dx++) {
+    for (const [uid, src, name, bearing, lat, lon] of stopGrid.get(`${cy + dy},${cx + dx}`) || []) {
+      const dist = meters(loc.lat, loc.lon, lat, lon);
+      if (dist <= RADIUS) out.push({ uid, src, name, bearing, lat, lon, dist });
+    }
+  }
+  return out;
+}
+
 async function findPoles(loc) {
+  if (loc && stopGrid) return localPoles(loc);
+  if (loc) loadStops();   // 背景下載，下一次就能在本機找
   const ck = loc ? `${loc.lat.toFixed(3)},${loc.lon.toFixed(3)}` : 'name:' + STOP_NAME;
   let raw = poleCache.get(ck);
   if (!raw || Date.now() - raw.at > META_TTL) {
@@ -171,7 +267,7 @@ async function getRoutes(rows) {
         .filter(u => u && !(routeCache.get(u)?.at > Date.now() - META_TTL));
       for (let i = 0; i < need.length; i += 20) {   // 一次最多查 20 條，避免網址太長
         const part = need.slice(i, i + 20);
-        const list = await tdx(`Route/${src}`, { $filter: part.map(u => `RouteUID eq ${odataStr(u)}`).join(' or ') }).catch(() => []);
+        const list = await tdx(`Route/${src}`, { $filter: part.map(u => `RouteUID eq ${odataStr(u)}`).join(' or ') }, BG).catch(() => []);
         for (const r of list) routeCache.set(r.RouteUID, { at: Date.now(), r });
         if (list.length) saveCache();
       }
@@ -197,10 +293,10 @@ let net = null, netIdx = null, netLoading = null;
 
 async function fetchStopOfRoute(src) {
   const base = { $top: 100000 };
-  try { return await tdx(`StopOfRoute/${src}`, { ...base, $select: 'RouteUID,RouteName,SubRouteUID,Direction,Stops' }); }
+  try { return await tdx(`StopOfRoute/${src}`, { ...base, $select: 'RouteUID,RouteName,SubRouteUID,Direction,Stops' }, BG); }
   catch (e) {
     if (!/HTTP 400/.test(e.message)) throw e;
-    return tdx(`StopOfRoute/${src}`, base);   // 不支援 $select 時改抓完整資料
+    return tdx(`StopOfRoute/${src}`, base, BG);   // 不支援 $select 時改抓完整資料
   }
 }
 function getNetwork() {
@@ -233,8 +329,6 @@ function getNetwork() {
 
 // 站名比對：台→臺、拿掉空白和括號、捷運站不分「捷運」和「站」，兩邊用同樣規則處理
 const norm = s => String(s || '').replace(/台/g, '臺').replace(/[(（].*?[)）]/g, '').replace(/\s/g, '').replace(/^捷運/, '').replace(/站$/, '');
-const CELL = 0.002;   // 約 200 公尺一格，用來找附近的站牌
-const cellOf = (lat, lon) => Math.round(lat / CELL) + ',' + Math.round(lon / CELL);
 function buildIndex(seqs) {
   const bySub = new Map(), byName = new Map(), grid = new Map();
   seqs.forEach((q, si) => {
@@ -298,8 +392,8 @@ async function legEtas(legs) {
   }
   for (const [src, m] of need) {
     const list = [...m.values()];
-    for (let i = 0; i < list.length; i += 10) {
-      const part = list.slice(i, i + 10);
+    for (let i = 0; i < list.length; i += 20) {
+      const part = list.slice(i, i + 20);
       const filter = part.map(l => `(StopUID eq ${odataStr(l.stop)} and RouteUID eq ${odataStr(l.route)} and Direction eq ${Number(l.dir)})`).join(' or ');
       const rows = await tdx(`EstimatedTimeOfArrival/${src}`, { $filter: filter });
       const at = Date.now();
@@ -476,12 +570,76 @@ async function plan(loc, dest) {
 }
 
 
+// 到站時間依「站牌」快取：附近的使用者、同一個人位置稍微移動，都共用同一份資料。
+// 同時有好幾個請求要查同一個站牌時，只向 TDX 查一次，其他請求等同一個結果
+const ETA_BATCH = 80;   // 一次呼叫最多查幾個站牌（臺北市同一根站牌每條路線各有一個 StopUID，附近常有上百個）
+const uidEta = new Map(), uidWait = new Map();   // StopUID → { at, rows } / 查詢中的 Promise
+// 有使用者位置時，先試 EstimatedTimeOfArrival/NearBy：一次呼叫就拿到附近所有縣市、客運的到站時間
+// （不然臺北市、新北市、公路客運要各查一次）。TDX 不支援時自動改回逐一查詢
+let nearbyOK = true;
+const nearWait = new Map();
+async function etaNearby(loc, poles) {
+  const srcOf = new Map(poles.map(p => [p.uid, p.src]));
+  const ck = loc.lat.toFixed(3) + ',' + loc.lon.toFixed(3);   // 100 公尺內同時查詢只呼叫一次
+  if (!nearWait.has(ck)) {
+    // 以格子中心查詢，半徑多 150 公尺，涵蓋這一格內所有使用者的範圍
+    const job = tdx('adv:EstimatedTimeOfArrival/NearBy', { $spatialFilter: `nearby(${loc.lat.toFixed(3)}, ${loc.lon.toFixed(3)}, ${RADIUS + 150})`, $top: 5000 })
+      .finally(() => nearWait.delete(ck));
+    nearWait.set(ck, job);
+  }
+  const data = await nearWait.get(ck);
+  const at = Date.now(), by = new Map(poles.map(p => [p.uid, []]));
+  for (const r of data) { const src = srcOf.get(r.StopUID); if (src) by.get(r.StopUID).push({ ...r, _src: src }); }
+  for (const [u, rows] of by) if (rows.length || !uidEta.has(u) || at - uidEta.get(u).at >= ETA_TTL) uidEta.set(u, { at, rows });
+}
+async function etaRows(poles, loc) {
+  if (loc && nearbyOK && poles.some(p => !(uidEta.get(p.uid)?.at > Date.now() - ETA_TTL) && !uidWait.has(p.uid))) {
+    try { await etaNearby(loc, poles); }
+    catch (e) {
+      if (/HTTP (400|404|405)/.test(e.message)) { nearbyOK = false; console.warn('[eta] TDX 不支援 NearBy，改用逐一查詢：', e.message); }
+      else if (e.busy) return { rows: [], warnings: [e.message], busy: e.retry };
+      else console.warn('[eta nearby]', e.message);
+    }
+  }
+  const need = new Map(), waits = new Set();
+  for (const p of poles) {
+    const hit = uidEta.get(p.uid);
+    if (hit && Date.now() - hit.at < ETA_TTL) continue;
+    if (uidWait.has(p.uid)) { waits.add(uidWait.get(p.uid)); continue; }
+    if (!need.has(p.src)) need.set(p.src, []);
+    need.get(p.src).push(p.uid);
+  }
+  for (const [src, uids] of need) {
+    for (let i = 0; i < uids.length; i += ETA_BATCH) {
+      const part = uids.slice(i, i + ETA_BATCH);
+      const job = tdx(`EstimatedTimeOfArrival/${src}`, { $filter: part.map(u => `StopUID eq ${odataStr(u)}`).join(' or ') }).then(data => {
+        const at = Date.now(), by = new Map(part.map(u => [u, []]));
+        for (const r of data) by.get(r.StopUID)?.push({ ...r, _src: src });
+        for (const [u, rows] of by) uidEta.set(u, { at, rows });
+      }).finally(() => { for (const u of part) if (uidWait.get(u) === job) uidWait.delete(u); });
+      for (const u of part) uidWait.set(u, job);
+      waits.add(job);
+    }
+  }
+  const warnings = []; let busy = 0;
+  for (const r of await Promise.allSettled(waits)) if (r.status === 'rejected') { warnings.push(r.reason.message); if (r.reason.busy) busy = Math.max(busy, r.reason.retry); }
+  if (uidEta.size > 20000) for (const [u, v] of uidEta) if (Date.now() - v.at > 10 * 60 * 1000) uidEta.delete(u);
+  // 每筆的秒數扣掉「這份資料已經放了幾秒」，換算成現在的剩餘時間
+  const rows = [];
+  for (const p of poles) {
+    const hit = uidEta.get(p.uid); if (!hit) continue;
+    const pass = Math.floor((Date.now() - hit.at) / 1000);
+    for (const r of hit.rows) rows.push(Number.isFinite(r.EstimateTime) ? { ...r, EstimateTime: Math.max(0, r.EstimateTime - pass) } : r);
+  }
+  return { rows, warnings: [...new Set(warnings)], busy };
+}
+
 const etaCache = new Map(), inflight = new Map();
 function liveEta(loc) {
   const ck = loc ? `${loc.lat},${loc.lon}` : 'name';
   const hit = etaCache.get(ck);
   const age = hit ? Date.now() - hit.at : Infinity;
-  if (age < ETA_TTL) return Promise.resolve(adjust(hit));
+  if (age < (hit?.partial ? 15000 : ETA_TTL)) return Promise.resolve(adjust(hit));
   if (!inflight.has(ck)) {   // 同時有好幾個請求時，只向 TDX 查一次
     const job = buildEta(loc, ck)
       .catch(e => { lastError.set(ck, e.message); throw e; })
@@ -533,19 +691,9 @@ async function buildEta(loc, ck) {
   if (loc) list = list.sort((a, b) => a.dist - b.dist).slice(0, MAX_GROUPS);
 
   // 2. 抓這些站牌的到站時間
-  const rows = [], warnings = [];
-  for (const src of SOURCES) {
-    const uids = list.flatMap(g => g.uids).filter(p => p.src === src).map(p => p.uid);
-    for (let i = 0; i < uids.length; i += 20) {
-      const part = uids.slice(i, i + 20);
-      try {
-        const data = await tdx(`EstimatedTimeOfArrival/${src}`, { $filter: part.map(u => `StopUID eq ${odataStr(u)}`).join(' or ') });
-        for (const r of data) rows.push({ ...r, _src: src });
-      } catch (e) { warnings.push(e.message); }
-    }
-  }
+  const { rows, warnings, busy } = await etaRows(list.flatMap(g => g.uids), loc);
   if (warnings.length) console.warn('[eta]', warnings.join('；'));
-  if (!rows.length && warnings.length) throw new Error(warnings[0]);
+  if (!rows.length && warnings.length) throw Object.assign(new Error(warnings[0]), busy ? { busy: true, retry: busy } : {});
   getRoutes(rows).catch(() => {});   // 不等它，路線終點在背景補上
   const srcPairs = [...new Map(rows.map(r => [r.RouteUID, r._src])).entries()];
 
@@ -579,7 +727,7 @@ async function buildEta(loc, ck) {
       .filter(s => s.routes.length)
       .sort((a, b) => loc ? a.dist - b.dist : a.dir.localeCompare(b.dir, 'zh-Hant'))
   };
-  const entry = { at: Date.now(), data };
+  const entry = { at: Date.now(), data, partial: warnings.length > 0 };   // 有部分沒查到時，15 秒後就重查
   etaCache.set(ck, entry);
   if (etaCache.size > 200) etaCache.delete(etaCache.keys().next().value);
   return adjust(entry);
@@ -613,18 +761,55 @@ function mockEta(loc) {
 // ---------- HTTP ----------
 const PUB = path.join(__dirname, 'public');
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon', '.webmanifest': 'application/manifest+json' };
-const json = (res, code, data) => res.writeHead(code, { 'content-type': MIME['.json'], 'cache-control': 'no-store' }).end(JSON.stringify(data));
+const zlib = require('node:zlib');
+// 回應超過 1 KB 而且瀏覽器支援時用 gzip 壓縮，手機網路比較快（網頁 58 KB 壓完約 15 KB）
+function send(req, res, code, headers, body) {
+  const buf = Buffer.isBuffer(body) ? body : Buffer.from(body);
+  if (buf.length > 1024 && /\bgzip\b/.test(req.headers['accept-encoding'] || '')) {
+    return res.writeHead(code, { ...headers, 'content-encoding': 'gzip', vary: 'Accept-Encoding' }).end(zlib.gzipSync(buf));
+  }
+  res.writeHead(code, headers).end(buf);
+}
+const json = (res, code, data, extra = {}) => send(res.req || { headers: {} }, res, code, { 'content-type': MIME['.json'], 'cache-control': 'no-store', ...extra }, JSON.stringify(data));
+// TDX 太忙（排隊太久）回 503 並告訴前端幾秒後再試；其他 TDX 錯誤回 502
+const fail = (res, e) => e.busy ? json(res, 503, { error: e.message, retry: e.retry }, { 'retry-after': String(e.retry) }) : json(res, 502, { error: e.message });
+
+// ---------- 每個使用者的請求次數限制 ----------
+// 每個 IP 有一個「次數桶」：最多存 LIMIT_BURST 點，每秒補回 LIMIT_RATE 點，每個 API 扣不同點數。
+// 正常使用（每分鐘更新幾次）遠低於上限；同一個人狂按、或程式大量呼叫時才會被擋
+const LIMIT_BURST = 20, LIMIT_RATE = 20 / 60;
+const COST = { '/api/eta': 1, '/api/direct': 3, '/api/legs': 1, '/api/ride': 1, '/api/raw': 5 };
+const buckets = new Map();
+// 部署在 Render 這類平台時，請求是經過平台的代理轉進來的，真正的使用者 IP 在 x-forwarded-for
+const TRUST_PROXY = Boolean(process.env.RENDER || process.env.TRUST_PROXY);
+const clientIp = req => (TRUST_PROXY && String(req.headers['x-forwarded-for'] || '').split(',')[0].trim()) || req.socket.remoteAddress || '?';
+function takeToken(req, cost) {
+  const ip = clientIp(req), now = Date.now();
+  const b = buckets.get(ip) || { t: LIMIT_BURST, at: now };
+  b.t = Math.min(LIMIT_BURST, b.t + (now - b.at) / 1000 * LIMIT_RATE); b.at = now;
+  buckets.set(ip, b);
+  if (b.t < cost) return Math.ceil((cost - b.t) / LIMIT_RATE);   // 還要等幾秒
+  b.t -= cost;
+  return 0;
+}
+setInterval(() => { const now = Date.now(); for (const [ip, b] of buckets) if (now - b.at > 10 * 60 * 1000) buckets.delete(ip); }, 60 * 1000).unref();
 
 const server = http.createServer(async (req, res) => {
   let u;
   try { u = new URL(req.url, 'http://localhost'); } catch { return json(res, 400, { error: '網址格式錯誤' }); }
+  if (u.pathname === '/api/status') return json(res, 200, { tdx: status(), stopsReady: Boolean(stopGrid), networkReady: Boolean(net) });
+  const cost = COST[u.pathname];
+  if (cost && LIVE) {
+    const wait = takeToken(req, cost);
+    if (wait) return json(res, 429, { error: `查詢太頻繁了，請 ${wait} 秒後再試`, retry: wait }, { 'retry-after': String(wait) });
+  }
 
   if (u.pathname === '/api/eta') {
     let loc;
     try { loc = parseLoc(u); } catch (e) { return json(res, 400, { error: e.message }); }
     if (!loc) return json(res, 400, { error: '需要你的位置才能找附近站牌，請先按「用我的位置找站牌」' });
     try { return json(res, 200, LIVE ? await liveEta(loc) : mockEta(loc)); }
-    catch (e) { console.error('[eta]', e.message); return json(res, 502, { error: e.message }); }
+    catch (e) { console.error('[eta]', e.message); return fail(res, e); }
   }
   if (u.pathname === '/api/direct') {
     if (!LIVE) return json(res, 400, { error: '查直達和轉乘需要 TDX 的路線停靠站資料，請先在 .env 填入金鑰（模擬模式沒有這份資料）' });
@@ -633,7 +818,7 @@ const server = http.createServer(async (req, res) => {
     if (!loc) return json(res, 400, { error: '需要你的位置才能找附近站牌，請先按「用我的位置找站牌」' });
     const dest = (u.searchParams.get('dest') || '').trim().slice(0, 40);
     try { return json(res, 200, await plan(loc, dest)); }
-    catch (e) { console.error('[direct]', e.message); return json(res, e.message === '請輸入目的地' ? 400 : 502, { error: e.message }); }
+    catch (e) { console.error('[direct]', e.message); return e.message === '請輸入目的地' ? json(res, 400, { error: e.message }) : fail(res, e); }
   }
   if (u.pathname === '/api/legs') {   // 等車時更新轉乘那班車的剩餘時間
     if (!LIVE) return json(res, 400, { error: '模擬模式沒有轉乘資料' });
@@ -645,7 +830,7 @@ const server = http.createServer(async (req, res) => {
       if (legs.some(l => !SOURCES.includes(l.src))) throw 0;
     } catch { return json(res, 400, { error: '參數格式錯誤' }); }
     try { return json(res, 200, { legs: await legEtas(legs), refresh: REFRESH }); }
-    catch (e) { return json(res, 502, { error: e.message }); }
+    catch (e) { return fail(res, e); }
   }
   if (u.pathname === '/api/ride') {   // 下車提醒：這條路線這個方向的每台車目前在哪一站
     if (!LIVE) return json(res, 400, { error: '模擬模式沒有公車位置資料' });
@@ -653,7 +838,7 @@ const server = http.createServer(async (req, res) => {
     const dir = Number(u.searchParams.get('dir')) === 1 ? 1 : 0;
     if (!SOURCES.includes(src) || !route) return json(res, 400, { error: '參數格式錯誤' });
     try { return json(res, 200, { buses: await rideBuses(src, route, dir), at: new Date().toISOString() }); }
-    catch (e) { return json(res, 502, { error: e.message }); }
+    catch (e) { return fail(res, e); }
   }
   if (u.pathname === '/api/raw') {
     if (!LIVE) return json(res, 400, { error: '模擬模式沒有原始資料，請先在 .env 填入金鑰' });
@@ -661,8 +846,8 @@ const server = http.createServer(async (req, res) => {
     for (const src of SOURCES) {
       const f = { $filter: `StopName/Zh_tw eq ${odataStr(STOP_NAME)}`, $top: 3 };
       out[src] = {
-        stop: await tdx(`Stop/${src}`, f).catch(e => e.message),
-        eta: await tdx(`EstimatedTimeOfArrival/${src}`, f).catch(e => e.message)
+        stop: await tdx(`Stop/${src}`, f, BG).catch(e => e.message),
+        eta: await tdx(`EstimatedTimeOfArrival/${src}`, f, BG).catch(e => e.message)
       };
     }
     return json(res, 200, out);
@@ -674,7 +859,7 @@ const server = http.createServer(async (req, res) => {
   if (!file.startsWith(PUB + path.sep)) return res.writeHead(403).end();
   fs.readFile(file, (err, buf) => {
     if (err) return res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' }).end('找不到檔案');
-    res.writeHead(200, { 'content-type': MIME[path.extname(file)] || 'application/octet-stream' }).end(buf);
+    send(req, res, 200, { 'content-type': MIME[path.extname(file)] || 'application/octet-stream', 'cache-control': 'no-cache' }, buf);
   });
 });
 server.on('error', e => {
@@ -688,4 +873,5 @@ server.on('error', e => {
 server.listen(PORT, HOST, () => {
   console.log(HOST === '127.0.0.1' ? `聽見公車：http://localhost:${PORT}` : `聽見公車：監聽 ${HOST}:${PORT}（部署模式，請用平台提供的 HTTPS 網址開啟）`);
   console.log(LIVE ? `即時模式：依使用者位置找站牌，半徑 ${RADIUS} 公尺，每 ${REFRESH} 秒更新` : '模擬模式：.env 沒有填 TDX_CLIENT_ID / TDX_CLIENT_SECRET，資料是假的');
+  if (LIVE) { loadStops(); getNetwork().catch(() => {}); }   // 背景準備站牌和路網，第一個使用者就不用等
 });

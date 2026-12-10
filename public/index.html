@@ -420,6 +420,7 @@ function syncSettings() {
 function check() {
   for (const r of st.watch) {
     const k = key(r), i = info(r), p = prev[k];
+    if (!i.off && i.t <= 60) seen[r] = {at: Date.now(), plate: find(r)?.plate || null};   // 這班車到站的時間和車牌，晚按「我上了」時用
     if (p !== undefined && !i.off) {
       if (p > 60 && i.t <= 60) { buzz([600, 200, 600, 200, 600]); say(r + ' 即將進站，請準備上車' + (trip?.rides[r] ? `。上車後按「我上了 ${r}」` : ''), true); }
       else if (p > st.th * 60 && i.t <= st.th * 60) { buzz([300, 150, 300]); say(r + ' ' + i.st + '到站，請準備', true); }
@@ -436,7 +437,7 @@ async function load() {
   try {
     const res = await fetch(`/api/eta?lat=${loc.lat}&lon=${loc.lon}`, {cache:'no-store'});
     const j = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(j.error || 'HTTP ' + res.status);
+    if (!res.ok) throw Object.assign(new Error(j.error || 'HTTP ' + res.status), {retry: (res.status === 503 || res.status === 429) && Number(j.retry) > 0 ? Number(j.retry) : 0});
     const first = !updated, fresh = relocated;
     relocated = false;
     if (j.stale && fresh) { relocated = true; throw new Error(j.warnings?.[0] || '資料暫時無法更新'); }
@@ -472,8 +473,15 @@ async function load() {
       }
     } else check();
   } catch (e) {
-    fails++;
-    if (fails === 1 || fails % 6 === 0) say('無法取得公車資料：' + e.message, true);
+    if (e.retry) {
+      // 伺服器忙碌（TDX 額度用完）不算連線失敗：剛定位、還沒有資料時告訴使用者，時間到自動再查一次
+      if (relocated || !updated) say(`查詢的人比較多，${e.retry} 秒後自動再試`, true);
+      clearTimeout(load.retryTimer);
+      load.retryTimer = setTimeout(load, e.retry * 1000 + 500);
+    } else {
+      fails++;
+      if (fails === 1 || fails % 6 === 0) say('無法取得公車資料：' + e.message, true);
+    }
   }
   loading = false;
   srcLine();
@@ -483,7 +491,7 @@ async function load() {
 function setLoc(next, msg) {
   loc = next; relocated = !!next; sinceLoad = 0;
   srcLine();
-  $('#locMsg').textContent = msg + (next ? ' 正在找附近站牌，第一次可能要等一分鐘左右。' : '');
+  $('#locMsg').textContent = msg + (next ? ' 正在找附近站牌，請稍等。' : '');
   load();
 }
 $('#locBtn').addEventListener('click', e => {
@@ -677,15 +685,26 @@ $('#tripForm').addEventListener('submit', async e => {
     const q = new URLSearchParams({dest, lat: loc.lat, lon: loc.lon});
     const res = await fetch('/api/direct?' + q, {cache:'no-store'});
     const j = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(j.error || 'HTTP ' + res.status);
+    if (!res.ok) throw Object.assign(new Error(j.error || 'HTTP ' + res.status), {retry: (res.status === 503 || res.status === 429) && Number(j.retry) > 0 ? Number(j.retry) : 0});
+    tripRetried = false;
     renderTrip(j);
   } catch (err) {
     lastTrip = [];
+    if (err.retry && !tripRetried) {
+      // 伺服器忙碌：自動再查一次（只重試一次，避免一直排隊）
+      tripRetried = true;
+      const m = `查詢的人比較多，${err.retry} 秒後自動再查一次，請稍等。`;
+      $('#tripMsg').textContent = m; say(m, true);
+      setTimeout(() => { tripBusy = false; $('#tripForm').requestSubmit(); }, err.retry * 1000 + 500);
+      return;   // tripBusy 保持 true，等重試，避免重複送出
+    }
+    tripRetried = false;
     $('#tripMsg').textContent = '查詢失敗：' + err.message;
     say('查詢失敗：' + err.message, true);
   }
   tripBusy = false;
 });
+let tripRetried = false;
 $('#tripRes').addEventListener('click', e => {
   const b = e.target.closest('[data-trip]'); if (!b) return;
   const o = lastTrip[+b.dataset.trip]; if (!o) return;
@@ -731,10 +750,13 @@ $('#gmapBtn').addEventListener('click', () => {
 
 // ---- 下車提醒 ----
 // 上車後追蹤使用者搭的那台車（TDX 每台車目前在哪一站），快到下車站時提醒；手機定位當作輔助
+const seen = {};   // 路線 → 最近一次車子到站的 {時間, 車牌}
 let trip = null;   // 選好的方案：{kind, rides:{路線: 沿途站牌}, x: 轉乘資訊}
 let ride = null;   // 搭車中：{seg, route, plate, idx, ev, phase, n, timer, gps}
 let wake = null;
 const RIDE_POLL = 20000;   // 每 20 秒查一次公車位置（約每分鐘 3 次 TDX 呼叫，搭車時會暫停查附近站牌）
+const RIDE_POLL_NEAR = 15000;   // 剩 3 站內改成 15 秒（後端快取也是 15 秒）
+const NEAR_M = 300;   // 手機定位離下車站 300 公尺內，就先提醒準備下車
 async function keepAwake(on) {   // 等車、搭車時讓螢幕不要自動關掉，避免提醒停住
   try {
     if (on && !wake && 'wakeLock' in navigator && document.visibilityState === 'visible') {
@@ -755,18 +777,24 @@ function renderBoard() {
 }
 $('#boardRow').addEventListener('click', e => {
   const b = e.target.closest('[data-board]'); if (!b || !trip) return;
-  const r = b.dataset.board, seg = trip.rides[r];
-  startRide(seg, r, find(r)?.plate || seg.plate || null, 'ride1');
+  const r = b.dataset.board, seg = trip.rides[r], x = find(r), last = seen[r];
+  // 準時按：車就在站上（1.5 分鐘內）→ 用現在的車牌
+  // 晚按：車已經開走（10 分鐘內到過站）→ 用當時那台車的車牌，現在的車牌是下一班
+  // 早按：車還沒到 → 先用下一班的車牌，等它到站才開始算
+  const eta = x && !STATUS[x.status] ? x.eta : null;
+  if (eta != null && eta <= 90) startRide(seg, r, x.plate || null, 'ride1', false);
+  else if (last && Date.now() - last.at < 10 * 60000) startRide(seg, r, last.plate, 'ride1', false);
+  else startRide(seg, r, x?.plate || null, 'ride1', eta != null);
 });
-function startRide(seg, route, plate, phase) {
-  ride = {seg, route, plate, idx: 0, ev: 1, p: 0, phase, n: seg.stops.length - 1, timer: null, gps: null, said: -1, found: false, err: ''};
+function startRide(seg, route, plate, phase, early) {
+  ride = {seg, route, plate, idx: 0, ev: 1, p: 0, phase, n: seg.stops.length - 1, timer: null, gps: null, said: -1, found: false, err: '', early: !!early, warned: false, fix: null, start: Date.now()};
   st.watch = []; save(); renderRoutes(); renderCards();
   $('#xferBox').hidden = true;
   $('#sRide').hidden = false;
   $('#rideEnd').textContent = '結束下車提醒';
   renderRide();
   $('#h-ride').focus();
-  say(`開始下車提醒。坐 ${ride.n} 站，到 ${nm(seg.stops[ride.n][1])} 下車。快到的時候會提醒你。`);
+  say((ride.early ? `${route} 還沒到站，到站後會自動開始追蹤。` : '開始下車提醒。') + `坐 ${ride.n} 站，到 ${nm(seg.stops[ride.n][1])} 下車。快到的時候會提醒你。`);
   keepAwake(true);
   // 有真的定位時，用手機 GPS 輔助判斷到了哪一站（模擬位置時不用）
   if (loc && !loc.sim && navigator.geolocation && window.isSecureContext) {
@@ -779,6 +807,24 @@ function stopRideTracking() {
   clearTimeout(ride.timer);
   if (ride.gps != null) navigator.geolocation.clearWatch(ride.gps);
   ride.gps = null; ride.timer = null;
+}
+// 還不知道使用者在哪一台車上時，從這條路線的車裡挑一台
+function pickBus(r, buses) {
+  const cands = buses.map(b => ({b, i: segPos(b)})).filter(x => x.i >= 0);
+  if (!cands.length) return null;
+  if (r.early) {   // 早按：等有車到了上車站（第 0 站）才認定是那一台
+    const at = cands.find(x => x.i === 0);
+    if (at) r.early = false;
+    return at ? at.b : null;
+  }
+  if (r.gps != null && !r.fix && Date.now() - r.start < 15000) return null;   // 有開定位就先等第一筆位置（最多 15 秒）再挑
+  if (r.fix) {   // 有手機定位：挑離使用者最近的那台（晚按也認得出來）
+    const d = x => { const [, , la, lo] = r.seg.stops[x.i]; return Number.isFinite(la) ? metersTo(r.fix.lat, r.fix.lon, la, lo) : Infinity; };
+    const best = cands.map(x => ({...x, d: d(x)})).sort((a, b) => a.d - b.d)[0];
+    if (best.d < 500) return best.b;
+  }
+  // 沒有定位：挑最近剛經過上車站的那台
+  return cands.sort((a, b) => a.i - b.i || (a.b.event === 0) - (b.b.event === 0))[0].b;
 }
 const segPos = b => {
   let i = ride.seg.stops.findIndex(([u]) => u === b.stop);
@@ -796,11 +842,7 @@ async function pollRide() {
     if (!res.ok) throw new Error(j.error || 'HTTP ' + res.status);
     if (ride !== r) return;
     let bus = r.plate ? j.buses.find(b => b.plate === r.plate) : null;
-    if (!bus && !r.found) {
-      // 還不知道是哪一台：找剛到上車站、或剛離開上車站的車
-      const near = j.buses.map(b => ({b, i: segPos(b)})).filter(x => x.i >= 0 && x.i <= 2).sort((a, b) => a.i - b.i || (a.b.event === 0) - (b.b.event === 0));
-      if (near.length) bus = near[0].b;
-    }
+    if (!bus && !r.found) bus = pickBus(r, j.buses);
     if (bus) {
       if (!r.found) { r.found = true; r.plate = bus.plate; }
       const i = segPos(bus);
@@ -809,17 +851,33 @@ async function pollRide() {
     r.err = '';
     r.updated = new Date();
   } catch (e) { r.err = e.message; }
-  if (ride === r) { renderRide(); if (ride.phase === 'ride1' || ride.phase === 'ride2') ride.timer = setTimeout(pollRide, RIDE_POLL); }
+  if (ride === r) { renderRide(); if (ride.phase === 'ride1' || ride.phase === 'ride2') ride.timer = setTimeout(pollRide, ride.n - ride.idx <= 3 ? RIDE_POLL_NEAR : RIDE_POLL); }
 }
 function onRideGps(p) {
   if (!ride || (ride.phase !== 'ride1' && ride.phase !== 'ride2') || p.coords.accuracy > 60) return;
-  let best = -1, bd = 40;   // 40 公尺內算「在這個站」
+  const lat = p.coords.latitude, lon = p.coords.longitude;
+  ride.fix = {lat, lon};
+  let best = -1, bd = 40;        // 40 公尺內算「在這個站」
+  let near = -1, nd = 150;       // 150 公尺內最近的站，用來估計大概到哪裡了
   ride.seg.stops.forEach(([, , la, lo], i) => {
     if (i < ride.idx || !Number.isFinite(la)) return;
-    const d = metersTo(p.coords.latitude, p.coords.longitude, la, lo);
+    const d = metersTo(lat, lon, la, lo);
     if (d < bd) { bd = d; best = i; }
+    if (d < nd) { nd = d; near = i; }
   });
-  if (best >= 0) { advance(best, 1); renderRide(); }
+  if (best >= 0) advance(best, 1);
+  if (!ride || ride.phase === 'xfer' || ride.phase === 'done') return;
+  // 提早提醒：離下車站 300 公尺內，而且確定已經坐到最後幾站（避免路線繞回來時太早響）
+  const [, , la, lo] = ride.seg.stops[ride.n];
+  if (!ride.warned && Number.isFinite(la)) {
+    const d = metersTo(lat, lon, la, lo);
+    if (d <= NEAR_M && (ride.idx >= ride.n - 3 || near >= ride.n - 2)) {
+      ride.warned = true;
+      buzz([400, 150, 400, 150, 400]);
+      say(`快到 ${nm(ride.seg.stops[ride.n][1])} 了，大約 ${Math.max(50, Math.round(d / 50) * 50)} 公尺，請按下車鈴，準備下車`, true);
+    }
+  }
+  renderRide();
 }
 // 公車到了第 i 站（ev：1 進站、0 離站）。只往前走，資料延遲或 GPS 跳動時不倒退
 function advance(i, ev) {
@@ -830,7 +888,10 @@ function advance(i, ev) {
   if (left <= 0) { arrived(ev === 0); return; }
   if (left === ride.said) return;
   ride.said = left;
-  if (left === 1) { buzz([400, 150, 400, 150, 400]); say(`下一站就是 ${alight}，請按下車鈴，準備下車`, true); }
+  if (left === 1) {
+    if (!ride.warned) { buzz([400, 150, 400, 150, 400]); say(`下一站就是 ${alight}，請按下車鈴，準備下車`, true); }
+    ride.warned = true;
+  }
   else if (left <= 3) say(`還有 ${left} 站到 ${alight}`);
 }
 function arrived(passed) {
@@ -872,15 +933,16 @@ function renderRide() {
     $('#rideSrc').textContent = '';
     return;
   }
-  $('#rideBig').textContent = left === 1 ? '下一站下車' : `還有 ${left} 站`;
+  $('#rideBig').textContent = left === 1 ? '下一站下車' : ride.warned ? '快到了，準備下車' : `還有 ${left} 站`;
   $('#rideLine').textContent = `搭 ${ride.route}，到 ${alight} 下車。現在${ride.ev === 0 ? '剛離開' : '在'} ${s[ride.idx][1]}`;
   $('#rideSrc').textContent = ride.err ? '公車位置暫時無法更新，會繼續重試' + (ride.gps != null ? '，也會用手機定位判斷' : '')
+    : ride.early ? `${ride.route} 還沒到站，到站後會自動開始追蹤`
     : !ride.found ? '正在找你搭的那台車…' + (ride.gps != null ? '（也會用手機定位判斷）' : '')
     : `車牌 ${ride.plate}，${ride.updated ? hms(ride.updated) + ' 更新' : ''}`;
 }
 $('#board2').addEventListener('click', () => {
   if (!ride || !trip?.x?.ride) return;
-  startRide(trip.x.ride, trip.x.route, null, 'ride2');
+  startRide(trip.x.ride, trip.x.route, null, 'ride2', curLeg?.eta != null && curLeg.eta > 90);
 });
 $('#rideNow').addEventListener('click', () => {
   if (!ride) return;
