@@ -126,6 +126,16 @@ ol.log li.u span{color:var(--red);font-weight:700}
 
 <main class="band">
   <div class="wrap flow">
+    <!-- 第一次使用：先選聲音模式（有沒有開螢幕閱讀器） -->
+    <section class="panel" id="sMode" aria-labelledby="h-mode" hidden>
+      <h2 id="h-mode" tabindex="-1">先選擇聲音</h2>
+      <p class="hint">你的手機有開螢幕閱讀器嗎？之後可以在「設定」裡改。</p>
+      <div class="row">
+        <button class="btn pri big" type="button" data-mode="sr">我有開螢幕閱讀器（VoiceOver 或 TalkBack）</button>
+        <button class="btn big" type="button" data-mode="tts">沒有，請網頁幫我唸</button>
+      </div>
+    </section>
+
     <!-- 搭車中：按「我上了」之後出現，提醒下車 -->
     <section class="panel waitp" id="sRide" aria-labelledby="h-ride" hidden>
       <h2 id="h-ride" tabindex="-1">搭車中</h2>
@@ -222,8 +232,8 @@ ol.log li.u span{color:var(--red);font-weight:700}
   </div>
 </footer>
 
-<div class="sr" id="live" aria-live="polite" aria-atomic="true"></div>
-<div class="sr" id="alert" aria-live="assertive" aria-atomic="true"></div>
+<div class="sr" id="live" role="status" aria-live="polite" aria-relevant="additions text"></div>
+<div class="sr" id="alert" role="alert" aria-live="assertive" aria-relevant="additions text"></div>
 
 <div id="ov" role="dialog" aria-modal="true" aria-label="大字號碼牌" hidden>
   <p>司機您好，我要搭</p>
@@ -247,7 +257,8 @@ let stale = false;
 
 const st = {stop:'', watch:[], mode:'tts', th:3, every:60, vib:true};
 // 只記住提醒設定；站牌和路線屬於上次所在的位置，重新開啟時不沿用，避免誤導
-try { const o = JSON.parse(localStorage.getItem('bus-live') || '{}'); for (const k of ['mode','th','every','vib']) if (k in o) st[k] = o[k]; } catch(e) {}
+let modeChosen = false;   // 還沒選過聲音模式時，第一次打開會先問
+try { const o = JSON.parse(localStorage.getItem('bus-live') || '{}'); modeChosen = 'mode' in o; for (const k of ['mode','th','every','vib']) if (k in o) st[k] = o[k]; } catch(e) {}
 if (![2,3,5].includes(+st.th)) st.th = 3;
 if (st.mode !== 'sr') st.mode = 'tts';
 const save = () => { try { localStorage.setItem('bus-live', JSON.stringify(st)); } catch(e) {} };
@@ -331,9 +342,11 @@ function say(text, urgent, focused) {
   while (log.children.length > 12) log.lastChild.remove();
   if (st.mode === 'sr') {
     if (focused) return;   // 焦點已經移到這段文字上，螢幕閱讀器會自己唸，不再重複
+    // 每句話新增一個段落（不是清空再填入）：iPhone 的 VoiceOver 才不會漏唸，同一句話再講一次也會唸
     const reg = urgent ? $('#alert') : $('#live');
-    reg.textContent = '';
-    setTimeout(() => { reg.textContent = text; }, 80);
+    const p = document.createElement('p');
+    reg.append(p);
+    setTimeout(() => { p.textContent = text; while (reg.children.length > 3) reg.firstElementChild.remove(); }, 150);
   }
   else if (unlocked && TTS) {
     try {
@@ -346,6 +359,26 @@ function say(text, urgent, focused) {
       speechSynthesis.speak(u);
     } catch(e) {}
   }
+}
+// 查詢中定時提示：開始時唸一次，之後每 5 秒提醒「還在查詢」，盲人才不會以為當機
+// countdown：伺服器忙碌、要等幾秒自動重試時，改成每 10 秒倒數
+let busyT = null, busyKind = '';
+function busyStart(kind, first, o = {}) {
+  busyStop();
+  busyKind = kind;
+  const t0 = Date.now(), verb = o.verb || '查詢';
+  if (first) say(first);
+  busyT = setInterval(() => {
+    const sec = Math.round((Date.now() - t0) / 1000);
+    if (o.countdown) { const left = o.countdown - sec; if (left > 2) say(`還有 ${left} 秒自動再試`); return; }
+    say(sec <= 6 ? `還在${verb}，請稍等`
+      : sec >= 20 && sec < 25 && o.long !== false ? `還在${verb}，已經 ${sec} 秒。可能是使用的人比較多，請繼續等`
+      : `還在${verb}，已經 ${sec} 秒`);
+  }, o.countdown ? 10000 : (o.every || 5000));
+}
+function busyStop(kind) {
+  if (kind && busyKind !== kind) return;
+  clearInterval(busyT); busyT = null; busyKind = '';
 }
 function buzz(p) { if (st.vib && navigator.vibrate) { try { navigator.vibrate(p); } catch(e) {} } }
 
@@ -460,6 +493,7 @@ async function load() {
       renderStops(); renderRoutes(); renderCards();
     } else updateCards();
     if (fresh) {
+      busyStop('stops');
       const s = stopObj();
       for (const r of st.watch) prev[key(r)] = info(r).t;
       $('#sTrip').hidden = !s;
@@ -475,12 +509,14 @@ async function load() {
   } catch (e) {
     if (e.retry) {
       // 伺服器忙碌（TDX 額度用完）不算連線失敗：剛定位、還沒有資料時告訴使用者，時間到自動再查一次
-      if (relocated || !updated) say(`查詢的人比較多，${e.retry} 秒後自動再試`, true);
+      if (relocated || !updated) busyStart('stops', `查詢的人比較多，${e.retry} 秒後自動再試，請稍等`, {countdown: e.retry});
       clearTimeout(load.retryTimer);
       load.retryTimer = setTimeout(load, e.retry * 1000 + 500);
     } else {
       fails++;
-      if (fails === 1 || fails % 6 === 0) say('無法取得公車資料：' + e.message, true);
+      busyStop('stops');
+      const net = e instanceof TypeError;   // fetch 失敗（沒有網路）是 TypeError
+      if (fails === 1 || fails % 6 === 0) say(net ? '網路好像斷了，請確認手機有連上網路，網頁會自動重試' : '無法取得公車資料：' + e.message + '。網頁會自動重試', true);
     }
   }
   loading = false;
@@ -492,6 +528,7 @@ function setLoc(next, msg) {
   loc = next; relocated = !!next; sinceLoad = 0;
   srcLine();
   $('#locMsg').textContent = msg + (next ? ' 正在找附近站牌，請稍等。' : '');
+  if (next) busyStart('stops', msg + '正在找附近的公車站牌，請稍等。', {verb: '找附近站牌'});
   load();
 }
 $('#locBtn').addEventListener('click', e => {
@@ -501,8 +538,9 @@ $('#locBtn').addEventListener('click', e => {
     $('#locMsg').textContent = m; say(m, true); return;
   }
   if (!navigator.geolocation) { say('這個瀏覽器不支援定位，請換一個瀏覽器', true); return; }
+  if (busyKind === 'loc') { say('正在定位，請稍等'); return; }
   $('#locMsg').textContent = '正在定位。第一次使用時，瀏覽器會問能不能使用位置，請選允許。';
-  say('正在定位');
+  busyStart('loc', '正在定位，請稍等。如果手機問能不能使用位置，請選允許。', {verb: '定位', long: false});
   navigator.geolocation.getCurrentPosition(p => {
     const acc = Math.round(p.coords.accuracy);
     setLoc({lat:p.coords.latitude, lon:p.coords.longitude, acc},
@@ -511,13 +549,13 @@ $('#locBtn').addEventListener('click', e => {
     const m = err.code === 1 ? '沒有定位權限。請到瀏覽器設定允許這個網站使用位置，再按一次「用我的位置找站牌」。'
       : err.code === 3 ? '定位逾時，可能在室內或訊號不好，請到戶外再試一次。'
       : '無法取得位置，請再試一次。';
+    busyStop('loc');
     $('#locMsg').textContent = m; say(m, true);
   }, {enableHighAccuracy:true, timeout:15000, maximumAge:10000});
 });
 $('#simBtn').addEventListener('click', e => {
   locByUser = !!e.isTrusted;
-  setLoc({...SIM}, '正在使用模擬位置：國立臺北教育大學門口（概略座標）。');
-  say('使用模擬位置');
+  setLoc({...SIM}, '使用模擬位置：國立臺北教育大學門口。');
 });
 
 // ---- events ----
@@ -551,6 +589,13 @@ $('#stopBtn').addEventListener('click', () => {
   if (!$('#sTrip').hidden) $('#dest').focus();
 });
 document.querySelectorAll('input[name=mode]').forEach(i => i.addEventListener('change', () => { st.mode = i.value; save(); syncSettings(); }));
+document.querySelectorAll('#sMode [data-mode]').forEach(b => b.addEventListener('click', () => {
+  st.mode = b.dataset.mode; save(); syncSettings();
+  $('#sMode').hidden = true;
+  say(st.mode === 'sr' ? '好，網頁不會自己出聲，改由螢幕閱讀器唸。下一步，請按「找我附近的站牌」。' : '好，網頁會自己唸。下一步，請按「找我附近的站牌」。');
+  $('#locBtn').focus();
+}));
+if (!modeChosen) { $('#sMode').hidden = false; setTimeout(() => $('#sMode [data-mode]').focus(), 300); }
 $('#srChk').addEventListener('change', e => { st.mode = e.target.checked ? 'sr' : 'tts'; save(); syncSettings(); say(e.target.checked ? '已改成交給螢幕閱讀器，網頁不會自己出聲' : '已改成網頁自己唸'); });
 $('#th').addEventListener('change', e => { st.th = +e.target.value; save(); updateCards(); });
 $('#every').addEventListener('change', e => { st.every = +e.target.value; save(); });
@@ -676,17 +721,20 @@ $('#tripForm').addEventListener('submit', async e => {
   const dest = $('#dest').value.trim();
   if (!dest) { say('請先輸入目的地', true); $('#dest').focus(); return; }
   if (!loc) { say('要先找你附近的站牌', true); $('#locBtn').focus(); return; }
-  if (tripBusy) return;
+  if (tripBusy) { say('還在查詢，請稍等'); return; }
   tripBusy = true;
   $('#tripRes').innerHTML = '';
-  $('#tripMsg').textContent = '正在查詢，請稍等。';
-  say('正在查詢');
+  const startMsg = tripRetried ? `正在重新查詢到 ${dest} 的公車，請稍等。` : `正在查詢到 ${dest} 的公車。會先找直達車，沒有直達再找轉乘一次，請稍等。`;
+  $('#tripMsg').textContent = startMsg;
+  $('#tripRes').setAttribute('aria-busy', 'true');
+  busyStart('trip', startMsg);
   try {
     const q = new URLSearchParams({dest, lat: loc.lat, lon: loc.lon});
     const res = await fetch('/api/direct?' + q, {cache:'no-store'});
     const j = await res.json().catch(() => ({}));
     if (!res.ok) throw Object.assign(new Error(j.error || 'HTTP ' + res.status), {retry: (res.status === 503 || res.status === 429) && Number(j.retry) > 0 ? Number(j.retry) : 0});
     tripRetried = false;
+    busyStop('trip'); $('#tripRes').removeAttribute('aria-busy');
     renderTrip(j);
   } catch (err) {
     lastTrip = [];
@@ -694,13 +742,17 @@ $('#tripForm').addEventListener('submit', async e => {
       // 伺服器忙碌：自動再查一次（只重試一次，避免一直排隊）
       tripRetried = true;
       const m = `查詢的人比較多，${err.retry} 秒後自動再查一次，請稍等。`;
-      $('#tripMsg').textContent = m; say(m, true);
+      $('#tripMsg').textContent = m;
+      busyStart('trip', m, {countdown: err.retry});
       setTimeout(() => { tripBusy = false; $('#tripForm').requestSubmit(); }, err.retry * 1000 + 500);
       return;   // tripBusy 保持 true，等重試，避免重複送出
     }
     tripRetried = false;
-    $('#tripMsg').textContent = '查詢失敗：' + err.message;
-    say('查詢失敗：' + err.message, true);
+    busyStop('trip'); $('#tripRes').removeAttribute('aria-busy');
+    const m = err instanceof TypeError ? '查詢失敗：網路好像斷了，請確認手機有連上網路，再按一次查詢。'
+      : `查詢失敗：${err.message}。請確認目的地是公車站名，例如「臺北車站」，再按一次查詢。`;
+    $('#tripMsg').textContent = m;
+    say(m, true);
   }
   tripBusy = false;
 });
@@ -803,6 +855,7 @@ function startRide(seg, route, plate, phase, early) {
   pollRide();
 }
 function stopRideTracking() {
+  busyStop('ride');
   if (!ride) return;
   clearTimeout(ride.timer);
   if (ride.gps != null) navigator.geolocation.clearWatch(ride.gps);
@@ -844,7 +897,7 @@ async function pollRide() {
     let bus = r.plate ? j.buses.find(b => b.plate === r.plate) : null;
     if (!bus && !r.found) bus = pickBus(r, j.buses);
     if (bus) {
-      if (!r.found) { r.found = true; r.plate = bus.plate; }
+      if (!r.found) { r.found = true; r.plate = bus.plate; busyStop('ride'); say(`找到你搭的車了，車牌 ${bus.plate}。到站前會提醒你下車`); }
       const i = segPos(bus);
       if (i >= 0) advance(i, bus.event);
     }
@@ -918,6 +971,10 @@ function arrived(passed) {
   }
 }
 function renderRide() {
+  // 還沒找到使用者搭的那台車時，每 10 秒提醒一次「還在找」
+  if (ride && (ride.phase === 'ride1' || ride.phase === 'ride2') && !ride.found && !ride.early) {
+    if (busyKind !== 'ride') busyStart('ride', '', {verb: '找你搭的那台車', every: 10000, long: false});
+  } else busyStop('ride');
   if (!ride) return;
   const s = ride.seg.stops, alight = s[ride.n][1], left = ride.n - ride.idx;
   if (ride.phase === 'xfer') {
