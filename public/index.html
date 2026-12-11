@@ -387,6 +387,8 @@ function busyStart(kind, first, o = {}) {
   };
   tick();
 }
+// 伺服器說的原因（例如「路線資料準備中」「現在查詢的人比較多」），去掉後面的「請稍後再試」
+const why = e => String(e.message || '').replace(/[，,]?\s*請稍後再試[。.]?$/, '') || '現在查詢的人比較多';
 function busyStop(kind) {
   if (kind && busyKind !== kind) return;
   clearTimeout(busyT); busyT = null; busyKind = '';
@@ -520,7 +522,7 @@ async function load() {
   } catch (e) {
     if (e.retry) {
       // 伺服器忙碌（TDX 額度用完）不算連線失敗：剛定位、還沒有資料時告訴使用者，時間到自動再查一次
-      if (relocated || !updated) busyStart('stops', '現在查詢的人比較多，等一下會自動再試，請稍等', {countdown: e.retry});
+      if (relocated || !updated) busyStart('stops', why(e) + '，等一下會自動再試，請稍等', {countdown: e.retry});
       clearTimeout(load.retryTimer);
       load.retryTimer = setTimeout(load, e.retry * 1000 + 500);
     } else {
@@ -759,7 +761,7 @@ $('#tripForm').addEventListener('submit', async e => {
     if (err.retry && !tripRetried) {
       // 伺服器忙碌：自動再查一次（只重試一次，避免一直排隊）
       tripRetried = true;
-      const m = '現在查詢的人比較多，等一下會自動再查一次，請稍等。';
+      const m = why(err) + '，等一下會自動再查一次，請稍等。';
       $('#tripMsg').textContent = m;
       busyStart('trip', m, {countdown: err.retry});
       setTimeout(() => { tripBusy = false; $('#tripForm').requestSubmit(); }, err.retry * 1000 + 500);

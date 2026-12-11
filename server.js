@@ -10,6 +10,31 @@
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
+const zlib = require('node:zlib');
+
+// 站牌和路網這種「不常變」的大資料，壓縮後存在 data/ 資料夾，而且要放進 git：
+// Render 每次部署、重啟或睡醒都會清掉伺服器上的檔案，有這份資料才不用一啟動就重新下載（以前要等三分鐘）。
+// 每天在背景向 TDX 更新一次，更新期間繼續用舊資料。剩餘時間、公車位置這些即時資料則每次都向 TDX 查，不會存在這裡
+const DATA = path.join(__dirname, 'data');
+const DAY = 24 * 3600 * 1000;
+function readData(name) {
+  let best = null;   // data/ 的壓縮檔和舊版的 .json 都試，用比較新的那份
+  for (const [file, gz] of [[path.join(DATA, name + '.json.gz'), true], [path.join(__dirname, name + '.json'), false]]) {
+    try {
+      const buf = fs.readFileSync(file);
+      const d = JSON.parse(gz ? zlib.gunzipSync(buf) : buf);
+      if (!best || d.at > best.at) best = d;
+    } catch { /* 沒有這個檔案 */ }
+  }
+  return best;
+}
+function writeData(name, obj) {
+  fs.mkdir(DATA, { recursive: true }, () => zlib.gzip(JSON.stringify(obj), { level: 9 }, (err, buf) => {
+    if (err) return console.warn(`[${name}] 無法壓縮：`, err.message);
+    fs.writeFile(path.join(DATA, name + '.json.gz'), buf, e => { if (e) console.warn(`[${name}] 無法寫入：`, e.message); });
+  }));
+}
+const ageText = at => { const h = Math.round((Date.now() - at) / 3600000); return h < 24 ? `${h} 小時前` : `${Math.round(h / 24)} 天前`; };
 
 try { process.loadEnvFile(path.join(__dirname, '.env')); } catch { /* 沒有 .env 就用模擬模式 */ }
 const ID = (process.env.TDX_CLIENT_ID || '').trim();
@@ -129,11 +154,11 @@ function throttle(prio) {
   }
   return new Promise(resolve => { queue[prio].push(resolve); pump(); });
 }
-const busyError = w => Object.assign(new Error(`現在查詢的人比較多，請約 ${Math.ceil(w / 1000)} 秒後再試`), { busy: true, retry: Math.ceil(w / 1000) });
+const busyError = w => Object.assign(new Error('現在查詢的人比較多，請稍後再試'), { busy: true, retry: Math.ceil(w / 1000) });
 const status = () => { prune(); return { perMinute, usedLastMinute: recent.length, waitingUser: queue[USER].length, waitingBackground: queue[BG].length }; };
 // 被限流（429）時暫停呼叫一段時間，不要一直重試，以免把額度用得更兇
 let coolUntil = 0;
-const coolError = () => new Error(`TDX 呼叫次數到上限，約 ${Math.ceil((coolUntil - Date.now()) / 1000)} 秒後再試`);
+const coolError = () => new Error('TDX 呼叫次數到上限，請稍後再試');
 async function tdx(p, params = {}, prio = USER) {
   if (prio === USER && Date.now() + MAX_WAIT < coolUntil) throw coolError();
   // NearBy 這類進階 API 在 /api/advanced 底下
@@ -178,10 +203,9 @@ function saveCache() {
 
 const CELL = 0.002;   // 約 200 公尺一格，用來找附近的站牌
 const cellOf = (lat, lon) => Math.round(lat / CELL) + ',' + Math.round(lon / CELL);
-// 全部站牌（含方向 Bearing）一次下載存成 stops.json，每 7 天更新一次（站牌很少變動）。
+// 全部站牌（含方向 Bearing）一次下載存成 data/stops.json.gz，每天在背景更新一次。
 // 有這份資料後，找附近站牌完全在本機計算，不用呼叫 TDX；還沒下載好之前，才改用逐一查詢
-const STOPS_FILE = path.join(__dirname, 'stops.json');
-const STOPS_TTL = 7 * 24 * 3600 * 1000;
+const STOPS_TTL = DAY;   // 每天更新一次
 let stopList = null, stopGrid = null, stopsLoading = null;
 function indexStops(list) {
   const g = new Map();
@@ -210,10 +234,11 @@ function loadStops() {
     }
     stopList = { at: Date.now(), list };
     stopGrid = indexStops(list);
-    fs.writeFile(STOPS_FILE, JSON.stringify(stopList), err => { if (err) console.warn('[stops] 無法寫入：', err.message); });
+    writeData('stops', stopList);
   })().catch(e => console.warn('[stops]', e.message)).finally(() => { stopsLoading = null; });
 }
-try { stopList = JSON.parse(fs.readFileSync(STOPS_FILE, 'utf8')); stopGrid = indexStops(stopList.list); console.log(`已載入站牌（${stopList.list.length} 個）`); } catch { stopList = null; }
+stopList = readData('stops');
+if (stopList) { stopGrid = indexStops(stopList.list); console.log(`已載入站牌（${stopList.list.length} 個，${ageText(stopList.at)}更新）`); }
 // 本機找附近站牌：RADIUS 公尺內，用 200 公尺一格的格子只看附近幾格
 function localPoles(loc) {
   const [cy, cx] = cellOf(loc.lat, loc.lon).split(',').map(Number);
@@ -287,8 +312,7 @@ function destination(row) {
 // ---------- 路網：直達與轉乘一次 ----------
 // 一次下載每個來源「所有路線依序停靠的站」（StopOfRoute），3 次呼叫就有整個路網，
 // 存成 network.json，每天更新一次。之後直達、轉乘都在本機計算，幾乎不用額度
-const NET_FILE = path.join(__dirname, 'network.json');
-const NET_TTL = 24 * 3600 * 1000;
+const NET_TTL = DAY;   // 每天更新一次
 let net = null, netIdx = null, netLoading = null;
 
 async function fetchStopOfRoute(src) {
@@ -319,7 +343,7 @@ function getNetwork() {
       }
       net = { at: Date.now(), seqs };
       netIdx = buildIndex(seqs);
-      fs.writeFile(NET_FILE, JSON.stringify(net), err => { if (err) console.warn('[network] 無法寫入：', err.message); });
+      writeData('network', net);
       return net;
     })().finally(() => { netLoading = null; });
     netLoading.catch(e => console.warn('[network]', e.message));
@@ -349,7 +373,8 @@ function buildIndex(seqs) {
 }
 
 // 啟動時讀取上次存的路網
-try { net = JSON.parse(fs.readFileSync(NET_FILE, 'utf8')); netIdx = buildIndex(net.seqs); console.log(`已載入路網（${net.seqs.length} 條路線方向）`); } catch { net = null; netIdx = null; }
+net = readData('network');
+if (net) { netIdx = buildIndex(net.seqs); console.log(`已載入路網（${net.seqs.length} 條路線方向，${ageText(net.at)}更新）`); }
 
 const GONE = new Set([2, 3, 4]);   // TDX StopStatus：2 交管不停靠、3 末班車已過、4 今日未營運，這些車搭不到
 const WALK = 0.8;          // 視障者步行速度抓每秒 0.8 公尺
@@ -443,7 +468,9 @@ async function rideBuses(src, route, dir) {
 async function plan(loc, dest) {
   const nd = norm(dest);
   if (!nd) throw new Error('請輸入目的地');
-  await getNetwork();
+  // 沒有路網資料時馬上告訴使用者，不要讓人空等下載；路網過期的話這次先用舊的，背景再更新
+  if (!net) { getNetwork().catch(() => {}); throw Object.assign(new Error('路線資料準備中，請稍後再試'), { busy: true, retry: 60 }); }
+  getNetwork().catch(() => {});
   await liveEta(loc);   // 確保附近站牌和到站資料已經在快取裡
   const hit = etaCache.get(loc ? `${loc.lat},${loc.lon}` : 'name');
   if (!hit) throw new Error('附近站牌資料還沒準備好，請稍後再試');
@@ -774,7 +801,6 @@ function mockEta(loc) {
 // ---------- HTTP ----------
 const PUB = path.join(__dirname, 'public');
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon', '.webmanifest': 'application/manifest+json' };
-const zlib = require('node:zlib');
 // 回應超過 1 KB 而且瀏覽器支援時用 gzip 壓縮，手機網路比較快（網頁 58 KB 壓完約 15 KB）
 function send(req, res, code, headers, body) {
   const buf = Buffer.isBuffer(body) ? body : Buffer.from(body);
@@ -814,7 +840,7 @@ const server = http.createServer(async (req, res) => {
   const cost = COST[u.pathname];
   if (cost && LIVE) {
     const wait = takeToken(req, cost);
-    if (wait) return json(res, 429, { error: `查詢太頻繁了，請 ${wait} 秒後再試`, retry: wait }, { 'retry-after': String(wait) });
+    if (wait) return json(res, 429, { error: '查詢太頻繁了，請稍後再試', retry: wait }, { 'retry-after': String(wait) });
   }
 
   if (u.pathname === '/api/eta') {
@@ -886,5 +912,8 @@ server.on('error', e => {
 server.listen(PORT, HOST, () => {
   console.log(HOST === '127.0.0.1' ? `聽見公車：http://localhost:${PORT}` : `聽見公車：監聽 ${HOST}:${PORT}（部署模式，請用平台提供的 HTTPS 網址開啟）`);
   console.log(LIVE ? `即時模式：依使用者位置找站牌，半徑 ${RADIUS} 公尺，每 ${REFRESH} 秒更新` : '模擬模式：.env 沒有填 TDX_CLIENT_ID / TDX_CLIENT_SECRET，資料是假的');
-  if (LIVE) { loadStops(); getNetwork().catch(() => {}); }   // 背景準備站牌和路網，第一個使用者就不用等
+  // 背景檢查站牌和路網：超過一天就更新，之後每小時檢查一次（沒過期不會呼叫 TDX）
+  const refresh = () => { if (LIVE) { loadStops(); getNetwork().catch(() => {}); } };
+  refresh();
+  setInterval(refresh, 3600 * 1000).unref();
 });
