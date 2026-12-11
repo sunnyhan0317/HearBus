@@ -217,7 +217,7 @@ ol.log li.u span{color:var(--red);font-weight:700}
       </div>
       <div class="field">
         <label for="every">定時播報</label>
-        <select id="every"><option value="0">不要定時播報</option><option value="30">每 30 秒</option><option value="60">每 1 分鐘</option><option value="120">每 2 分鐘</option></select>
+        <select id="every"><option value="0">不要定時播報</option><option value="60">每 1 分鐘</option><option value="120">每 2 分鐘</option><option value="300">每 5 分鐘</option></select>
       </div>
       <label class="chk"><input type="checkbox" id="vib"> 快到站時震動（Android 手機）</label>
       <div class="row"><button class="btn" id="test" type="button">試聽語音</button></div>
@@ -255,11 +255,12 @@ const STATUS = {1:'尚未發車', 2:'交管不停靠', 3:'末班車已過', 4:'�
 let REFRESH = 30;   // 會改成後端回傳的 refresh 秒數
 let stale = false;
 
-const st = {stop:'', watch:[], mode:'tts', th:3, every:60, vib:true};
+const st = {stop:'', watch:[], mode:'tts', th:3, every:120, vib:true};   // 定時播報預設每 2 分鐘，比較不吵
 // 只記住提醒設定；站牌和路線屬於上次所在的位置，重新開啟時不沿用，避免誤導
 let modeChosen = false;   // 還沒選過聲音模式時，第一次打開會先問
 try { const o = JSON.parse(localStorage.getItem('bus-live') || '{}'); modeChosen = 'mode' in o; for (const k of ['mode','th','every','vib']) if (k in o) st[k] = o[k]; } catch(e) {}
 if (![2,3,5].includes(+st.th)) st.th = 3;
+if (![0,60,120,300].includes(+st.every)) st.every = 120;
 if (st.mode !== 'sr') st.mode = 'tts';
 const save = () => { try { localStorage.setItem('bus-live', JSON.stringify(st)); } catch(e) {} };
 
@@ -333,6 +334,7 @@ const pad = n => String(n).padStart(2, '0');
 const hms = d => pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
 // 只用一種聲音：網頁語音，或交給螢幕閱讀器，避免兩個聲音同時講
 function say(text, urgent, focused) {
+  lastSpoke = Date.now();
   const li = document.createElement('li');
   if (urgent) li.className = 'u';
   const t = document.createElement('time'); t.textContent = hms(new Date());
@@ -360,26 +362,34 @@ function say(text, urgent, focused) {
     } catch(e) {}
   }
 }
-// 查詢中定時提示：開始時唸一次，之後每 10 秒提醒「還在查詢」，盲人才不會以為當機
-// （5 秒太吵，10 秒既不會讓人以為當機，也不會一直打斷）
-// countdown：伺服器忙碌、要等幾秒自動重試時，改成每 15 秒倒數
-let busyT = null, busyKind = '';
+// 查詢中定時提示：開始時唸一次，之後間隔越拉越長（10 秒、20 秒、之後每 30 秒）提醒「還在查詢」，
+// 讓人知道網頁沒有當機，又不會一直打斷。不唸秒數。剛好有其他話在講或剛講完，就跳過這一次
+// countdown：伺服器忙碌、要等一下自動重試時，每 20 秒提醒一次「還在等」
+let busyT = null, busyKind = '', lastSpoke = 0;
+const spokeRecently = ms => Date.now() - lastSpoke < ms || (st.mode !== 'sr' && TTS && speechSynthesis.speaking);
 function busyStart(kind, first, o = {}) {
   busyStop();
   busyKind = kind;
-  const t0 = Date.now(), verb = o.verb || '查詢';
+  const verb = o.verb || '查詢', gaps = o.every ? [o.every] : o.countdown ? [20000] : [10000, 20000, 30000];
+  let n = 0;
   if (first) say(first);
-  busyT = setInterval(() => {
-    const sec = Math.round((Date.now() - t0) / 1000);
-    if (o.countdown) { const left = o.countdown - sec; if (left > 2) say(`還有 ${left} 秒自動再試`); return; }
-    say(sec <= 12 ? `還在${verb}，請稍等`
-      : sec >= 20 && sec < 30 && o.long !== false ? `還在${verb}，已經 ${sec} 秒。可能是使用的人比較多，請繼續等`
-      : `還在${verb}，已經 ${sec} 秒`);
-  }, o.countdown ? 15000 : (o.every || 10000));
+  const tick = () => {
+    busyT = setTimeout(() => {
+      if (busyKind !== kind) return;
+      if (!spokeRecently(8000)) {
+        n++;
+        say(o.countdown ? '還在等，等一下會自動再試'
+          : n === 2 && o.long !== false ? `還在${verb}，可能是使用的人比較多，請再等一下`
+          : `還在${verb}，請稍等`);
+      }
+      tick();
+    }, gaps[Math.min(n, gaps.length - 1)]);
+  };
+  tick();
 }
 function busyStop(kind) {
   if (kind && busyKind !== kind) return;
-  clearInterval(busyT); busyT = null; busyKind = '';
+  clearTimeout(busyT); busyT = null; busyKind = '';
 }
 function buzz(p) { if (st.vib && navigator.vibrate) { try { navigator.vibrate(p); } catch(e) {} } }
 
@@ -510,7 +520,7 @@ async function load() {
   } catch (e) {
     if (e.retry) {
       // 伺服器忙碌（TDX 額度用完）不算連線失敗：剛定位、還沒有資料時告訴使用者，時間到自動再查一次
-      if (relocated || !updated) busyStart('stops', `查詢的人比較多，${e.retry} 秒後自動再試，請稍等`, {countdown: e.retry});
+      if (relocated || !updated) busyStart('stops', '現在查詢的人比較多，等一下會自動再試，請稍等', {countdown: e.retry});
       clearTimeout(load.retryTimer);
       load.retryTimer = setTimeout(load, e.retry * 1000 + 500);
     } else {
@@ -653,19 +663,24 @@ async function refreshTripLegs() {
       if (!l) continue;
       Object.assign(x, l, {legPending: false, unavailable: [1, 2, 3, 4].includes(l.status)});
     }
+    lastJ.transfers = lastTrip = lastTrip.filter(o => ![2, 3, 4].includes(o.transfer.status));   // 搭不到的拿掉
+    if (!lastTrip.length) { renderTrip(lastJ); return; }
     renderTrip(lastJ, true);
     say('轉乘時間已更新。' + legShort(lastTrip[0].transfer));
   } catch (e) { legRetry = setTimeout(refreshTripLegs, 20000); }
 }
+// 同樣原因的路線合在一起唸：「211、568、680 末班車已過」
+const goneText = list => [...new Set(list.map(x => x.status))].map(k => `${[...new Set(list.filter(x => x.status === k).map(x => x.route))].join('、')} ${STATUS[k]}`).join('，');
 function renderTrip(j, quiet) {
   lastJ = j;
   clearTimeout(legRetry);
   const n = j.direct.length, m = j.transfers.length;
   const note = j.exact ? '' : `沒有完全相同的站名，用「${j.matches.slice(0, 3).map(nm).join('、')}」比對。`;
+  const sk = j.skipped || [], skx = j.skippedXfer || [];
   let msg, html = '';
   if (n) {
     lastKind = 'direct'; lastTrip = j.direct;
-    msg = `直達 ${nm(j.dest)} 有 ${n} 條。最早到目的地的是 ${directShort(j.direct[0])}。${note}`;
+    msg = `直達 ${nm(j.dest)} 有 ${n} 條。最早到目的地的是 ${directShort(j.direct[0])}。${sk.length ? `另外 ${goneText(sk)}，沒有列出。` : ''}${note}`;
     html = j.direct.map((o, i) => `<li><button class="opt" type="button" data-trip="${i}">
       <span class="chip">${esc(o.route)}</span>
       <span class="t"><b>${esc(tripWhen(o))}，坐 ${o.stops} 站${o.mayMiss ? '（走過去可能趕不上）' : ''}</b>
@@ -674,8 +689,8 @@ function renderTrip(j, quiet) {
   } else if (m) {
     lastKind = 'xfer'; lastTrip = j.transfers;
     const ok = j.transfers.filter(o => !o.transfer.unavailable);
-    msg = ok.length ? `沒有直達，有 ${ok.length} 個轉乘一次的方案。最早到目的地的是 ${xferShort(ok[0])}。${note}`
-      : `沒有直達。轉乘一次的方案，轉乘公車現在都停駛。${note}`;
+    msg = (sk.length ? `直達的 ${goneText(sk)}。` : '') + (ok.length ? `${sk.length ? '' : '沒有直達，'}有 ${ok.length} 個轉乘一次的方案。最早到目的地的是 ${xferShort(ok[0])}。${note}`
+      : `轉乘一次的方案，轉乘公車現在都停駛。${note}`);
     html = j.transfers.map((o, i) => { const x = o.transfer; return `<li><button class="opt" type="button" data-trip="${i}">
       <span class="chip">${esc(o.route)}</span>
       <span class="t"><b>${x.unavailable ? `現在搭不到：${esc(x.route)} ${esc(STATUS[x.status])}` : `轉 ${esc(x.route)}，總共約 ${o.minutes} 分鐘`}</b>
@@ -684,7 +699,9 @@ function renderTrip(j, quiet) {
       <span>站牌：${esc(o.stopName)}，${esc(dirShort(o))}，${esc(distOf(o))}</span></span></button></li>`; }).join('');
   } else {
     lastTrip = [];
-    msg = `附近沒有公車能直達，或轉乘一次到 ${nm(j.dest)}。${note}請確認站名，或用 Google 地圖規劃。`;
+    msg = sk.length || skx.length
+      ? `現在沒有車可以到 ${nm(j.dest)}：${goneText([...sk, ...skx])}。${note}可以改搭計程車，或用 Google 地圖規劃。`
+      : `附近沒有公車能直達，或轉乘一次到 ${nm(j.dest)}。${note}請確認站名，或用 Google 地圖規劃。`;
   }
   $('#tripMsg').textContent = msg + (lastTrip.length ? '選一個方案就開始等車。' : '');
   $('#tripRes').innerHTML = html;
@@ -742,7 +759,7 @@ $('#tripForm').addEventListener('submit', async e => {
     if (err.retry && !tripRetried) {
       // 伺服器忙碌：自動再查一次（只重試一次，避免一直排隊）
       tripRetried = true;
-      const m = `查詢的人比較多，${err.retry} 秒後自動再查一次，請稍等。`;
+      const m = '現在查詢的人比較多，等一下會自動再查一次，請稍等。';
       $('#tripMsg').textContent = m;
       busyStart('trip', m, {countdown: err.retry});
       setTimeout(() => { tripBusy = false; $('#tripForm').requestSubmit(); }, err.retry * 1000 + 500);
@@ -1062,7 +1079,8 @@ setInterval(() => {
   }
   if (++sinceLoad >= REFRESH) { sinceLoad = 0; if (!ride) load(); loadLeg(); if (ride?.phase === 'xfer') renderRide(); }
   else if (updated) check();
-  if (st.every && st.watch.length && updated && ++since >= st.every) { since = 0; say(sortedWatch().map(sentence).join('。') + (curLeg ? '。' + legShort(curLeg) : '')); }
+  // 定時播報：搭車中不播；剛有其他提醒的話，等安靜 15 秒後再播，避免一句接一句
+  if (st.every && st.watch.length && updated && !(ride && ride.phase !== 'xfer') && ++since >= st.every && !spokeRecently(15000)) { since = 0; say(sortedWatch().map(sentence).join('。') + (curLeg ? '。' + legShort(curLeg) : '')); }
   updateCards();
   if (!$('#ov').hidden) showPlate();
 }, 1000);

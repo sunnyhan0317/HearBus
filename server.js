@@ -351,6 +351,7 @@ function buildIndex(seqs) {
 // 啟動時讀取上次存的路網
 try { net = JSON.parse(fs.readFileSync(NET_FILE, 'utf8')); netIdx = buildIndex(net.seqs); console.log(`已載入路網（${net.seqs.length} 條路線方向）`); } catch { net = null; netIdx = null; }
 
+const GONE = new Set([2, 3, 4]);   // TDX StopStatus：2 交管不停靠、3 末班車已過、4 今日未營運，這些車搭不到
 const WALK = 0.8;          // 視障者步行速度抓每秒 0.8 公尺
 const RIDE = 100;          // 公車每站大約 100 秒，只用來排序和粗估
 const XFER_NEAR = 30;      // 30 公尺內算「同一個站牌」轉乘
@@ -467,7 +468,9 @@ async function plan(loc, dest) {
   const matches = [...new Set([...dmap].flatMap(([si, is]) => is.map(i => net.seqs[si].stops[i][1])))].slice(0, 8);
 
   // 起點：附近站牌上每條路線（含方向、上車的站）
-  const cands = [];
+  // 搭不到的車不推薦：交管不停靠（2）、末班車已過（3）、今日未營運（4）。
+  // 尚未發車（1）可能等一下就發車，保留但排在有到站時間的車後面
+  const cands = [], gone = [];
   hit.data.stops.forEach((s, gi) => s.routes.forEach((r, ri) => {
     if (!r._k) return;
     const [uid, sub, dir, stopUID] = r._k;
@@ -475,8 +478,12 @@ async function plan(loc, dest) {
     if (si == null) return;
     const from = net.seqs[si].stops.findIndex(([u]) => u === stopUID);
     if (from < 0) return;
+    if (GONE.has(r.status)) { gone.push({ si, from, route: r.route, status: r.status }); return; }
     cands.push({ g: now.stops[gi], r: now.stops[gi].routes[ri], si, from });
   }));
+  // 本來可以直達、但今天搭不到的路線，告訴使用者為什麼沒列出
+  const skipped = [...new Map(gone.filter(x => firstAfter(x.si, x.from) != null).map(x => [x.route, { route: x.route, status: x.status }])).values()];
+  const skippedXfer = [];
   const walkTo = g => (g.dist != null ? Math.round(g.dist / WALK) : 0);
   const board = c => {
     const walk = walkTo(c.g);
@@ -559,6 +566,12 @@ async function plan(loc, dest) {
           x.wait = Math.max(0, x.eta - x.arrive);   // 粗估在轉乘站要等多久
         }
       }
+      // 第二段搭不到（交管不停靠、末班車已過、今日未營運）的方案直接拿掉
+      transfers = transfers.filter(o => {
+        if (!GONE.has(o.transfer.status)) return true;
+        if (!skippedXfer.some(x => x.route === o.transfer.route)) skippedXfer.push({ route: o.transfer.route, status: o.transfer.status });
+        return false;
+      });
       // 能搭的排前面，再依總時間排序
       transfers.sort((p, q) => (p.transfer.unavailable - q.transfer.unavailable) || (p.minutes - q.minutes));
     } catch (e) {
@@ -566,7 +579,7 @@ async function plan(loc, dest) {
       for (const o of transfers) o.transfer.legPending = true;   // 前端會顯示「稍後更新」並自動再查
     }
   }
-  return { dest, exact, matches, direct, options: direct, transfers, checked: cands.length, networkAge: Math.round((Date.now() - net.at) / 60000), refresh: REFRESH };
+  return { dest, exact, matches, direct, options: direct, transfers, skipped, skippedXfer, checked: cands.length, networkAge: Math.round((Date.now() - net.at) / 60000), refresh: REFRESH };
 }
 
 
