@@ -28,7 +28,7 @@ body{background:var(--bg);color:var(--ink);font:17px/1.6 "Noto Sans TC","PingFan
 .top h1{margin:0;font-size:clamp(34px,5vw,50px);font-weight:900;line-height:1.05;letter-spacing:-.01em}
 .top p{margin:8px 0 0;font-size:17px;color:#dbe7ff}
 .flow{max-width:780px;display:grid;gap:22px}
-.big{width:100%;min-height:72px;font-size:22px;margin:6px 0 10px}
+.btn.big{width:100%;min-height:72px;font-size:22px;margin:6px 0 10px}
 .small{min-height:44px;font-size:15px;margin-top:8px}
 details.panel>summary,.logbox>summary{font-size:20px;font-weight:900;cursor:pointer;min-height:44px;display:flex;align-items:center}
 .logbox{margin-top:14px}.logbox>summary{font-size:16px}
@@ -84,6 +84,8 @@ ul.pick{list-style:none;margin:0;padding:0;display:grid;gap:8px}
 a.btn{display:inline-flex;align-items:center;text-decoration:none;color:inherit}
 #dest{flex:1 1 14em;min-height:52px;padding:8px 12px;border-radius:10px;border:2px solid var(--ink);background:var(--bg);color:inherit;font:inherit;font-size:17px}
 #tripForm{margin:0}
+#tripForm .hint{flex:1 0 100%;margin:0}
+#tripForm .big{margin:8px 0 10px}
 .chip{font-weight:900;font-size:22px;min-width:3em;text-align:center;padding:2px 8px;border-radius:6px;background:var(--yel);color:#000;border:2px solid #000;white-space:nowrap}
 .tick{font-size:15px;font-weight:700;white-space:nowrap;color:var(--mute)}
 .opt[aria-pressed=true] .tick{color:var(--blue)}
@@ -185,10 +187,10 @@ ol.log li.u span{color:var(--red);font-weight:700}
       <h2 id="h-trip">要去哪裡？</h2>
       <form id="tripForm" class="field">
         <label for="dest">目的地站名</label>
-        <input id="dest" type="text" autocomplete="off" enterkeyhint="search" placeholder="例如：臺北車站">
-        <button class="btn pri" type="submit">找公車</button>
+        <p class="hint" id="destHint">可以用鍵盤上的麥克風說出站名。輸入完，按「找公車」或鍵盤上的「搜尋」。</p>
+        <input id="dest" type="text" autocomplete="off" enterkeyhint="search" placeholder="例如：臺北車站" aria-describedby="destHint">
+        <button class="btn pri big" id="findBtn" type="submit">找公車</button>
       </form>
-      <p class="hint">可以用鍵盤上的麥克風說出站名。</p>
       <p class="msg" id="tripMsg" tabindex="-1"></p>
       <ul class="pick" id="tripRes" aria-label="搭車方案"></ul>
       <div class="row"><button class="btn" id="gmapBtn" type="button">用 Google 地圖規劃（含捷運）</button></div>
@@ -736,6 +738,15 @@ function showPlan(text, walkTo, leg) {
   $('#xferWalk').hidden = !walkTo;
   if (walkTo) $('#xferWalk').href = `https://www.google.com/maps/dir/?api=1&destination=${walkTo.lat},${walkTo.lon}&travelmode=walking&dir_action=navigate`;
 }
+// 手機鍵盤升起來時，「找公車」在輸入框下面，常常被鍵盤遮住：捲動頁面，讓按鈕留在鍵盤上方
+function showFindBtn() {
+  const v = window.visualViewport;
+  if (!v || document.activeElement !== $('#dest')) return;
+  const over = $('#findBtn').getBoundingClientRect().bottom + 12 - (v.offsetTop + v.height);
+  if (over > 0) window.scrollBy(0, over);
+}
+$('#dest').addEventListener('focus', () => setTimeout(showFindBtn, 350));
+window.visualViewport?.addEventListener('resize', showFindBtn);
 $('#tripForm').addEventListener('submit', async e => {
   e.preventDefault();
   const dest = $('#dest').value.trim();
