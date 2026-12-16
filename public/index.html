@@ -791,14 +791,12 @@ $('#tripRes').addEventListener('click', e => {
     trip = {kind: 'xfer', rides: {[o.route]: {...o.ride, plate: o.plate}}, x};
     msg = `開始等 ${o.route}，${tripWhen(o)}。請到 ${nm(o.stopName)} 站牌，${dirShort(o)}，${distOf(o)}。坐 ${o.stops} 站，${xferHow(x)}。`;
   } else {
-    // 同一個站牌上其他也直達的路線一起等，哪一班先來就搭哪一班
-    const same = lastTrip.filter(x => x.stopId === o.stopId).map(x => x.route);
-    st.watch = [o.route, ...same.filter(r => r !== o.route)];
-    const others = st.watch.slice(1);
-    showPlan(`搭 ${st.watch.join(' 或 ')}，坐約 ${o.stops} 站到 ${o.alight}`, null);
+    // 只等使用者選的這一條。其他直達路線不自動加進來，畫面才不會被沒選的公車和按鈕佔滿
+    st.watch = [o.route];
+    showPlan(`搭 ${o.route}，坐 ${o.stops} 站到 ${o.alight}`, null);
     trip = {kind: 'direct', rides: Object.fromEntries(lastTrip.filter(x => x.stopId === o.stopId && x.ride).map(x => [x.route, {...x.ride, plate: x.plate}]))};
-    curPlan = directFull(o) + (others.length ? `${others.join('、')} 也會到，哪一班先來就搭哪一班。` : '');
-    msg = `開始等 ${o.route}，${tripWhen(o)}。請到 ${nm(o.stopName)} 站牌，${dirShort(o)}，${distOf(o)}。` + (others.length ? `也會提醒 ${others.join('、')}。` : '');
+    curPlan = directFull(o);
+    msg = `開始等 ${o.route}，${tripWhen(o)}。請到 ${nm(o.stopName)} 站牌，${dirShort(o)}，${distOf(o)}。`;
   }
   for (const r of st.watch) prev[key(r)] = info(r).t;
   save(); renderStops(); renderRoutes(); renderCards();
