@@ -108,7 +108,7 @@ ol.log li.u span{color:var(--red);font-weight:700}
 #ov{position:fixed;inset:0;z-index:9;background:#000;color:var(--yel);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2vh;padding:16px;text-align:center}
 #ov[hidden]{display:none}
 #ov p{margin:0;font-size:clamp(26px,6vw,56px);font-weight:900;line-height:1.1}
-#ov .pn{font-size:clamp(120px,38vw,420px);line-height:.95;font-weight:900;letter-spacing:-.03em}
+#ov .pn{width:100%;font-size:120px;line-height:1.15;padding:.04em .06em;font-weight:900;letter-spacing:-.03em;overflow:hidden}
 #ov.flash .pn{animation:fl 1s steps(1) infinite}
 @keyframes fl{50%{color:#000;background:var(--yel)}}
 #ov .row{justify-content:center}
@@ -1054,13 +1054,29 @@ $('#rideEnd').addEventListener('click', () => {
 let plateIdx = 0, opener = null;
 function showPlate() {
   const list = sortedWatch();
-  $('#pn').textContent = list.length ? list[plateIdx % list.length] : '—';
+  const t = list.length ? list[plateIdx % list.length] : '—';
+  if ($('#pn').textContent !== t) { $('#pn').textContent = t; fitPlate(); }
   $('#ovNext').hidden = list.length < 2;
 }
+// 號碼要越大越好，但不能被切掉：找出放得進螢幕寬度、又不超過約一半螢幕高度的最大字級
+// 「和平幹線」這種長名字會自動折成兩行，數字（例如 307、紅32）不會從中間折斷
+function fitPlate() {
+  const el = $('#pn');
+  if ($('#ov').hidden) return;
+  const maxH = window.innerHeight * 0.55;
+  let lo = 40, hi = 480;
+  while (hi - lo > 2) {
+    const mid = (lo + hi) / 2;
+    el.style.fontSize = mid + 'px';
+    if (el.scrollWidth <= el.clientWidth && el.scrollHeight <= maxH) lo = mid; else hi = mid;
+  }
+  el.style.fontSize = lo + 'px';
+}
+window.addEventListener('resize', fitPlate);
 $('#plateBtn').addEventListener('click', e => {
   if (!st.watch.length) { say('請先選一條要等的路線，才能顯示號碼牌'); return; }
   opener = e.currentTarget; plateIdx = 0; showPlate();
-  $('#ov').hidden = false; $('#ovClose').focus();
+  $('#ov').hidden = false; fitPlate(); $('#ovClose').focus();
   say('號碼牌 ' + $('#pn').textContent + '。螢幕朝向來車');
 });
 $('#ovNext').addEventListener('click', () => { plateIdx++; showPlate(); say('號碼牌改成 ' + $('#pn').textContent); });
